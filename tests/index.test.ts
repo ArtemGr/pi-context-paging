@@ -813,7 +813,7 @@ test("context-paging status reports the effective state without changing it", as
 	}
 });
 
-test("context-paging off leaves outgoing context unchanged and disables all recovery tools", async () => {
+test("context-paging off leaves outgoing context unchanged while keeping recovery tools usable", async () => {
 	const { harness, messages } = resetFixture();
 	const before = structuredClone(harness.branch());
 	await runPagingCommand(harness, "  off  ");
@@ -822,9 +822,7 @@ test("context-paging off leaves outgoing context unchanged and disables all reco
 	for (const reason of ["threshold", "overflow", "manual"]) {
 		assert.equal(await emit(harness, "session_before_compact", { reason }), undefined);
 	}
-	for (const tool of harness.tools) {
-		await assert.rejects(() => tool.execute("call", {}, undefined, undefined, harness.ctx), /recovery tools are disabled/);
-	}
+	assert.ok((await searchIds(harness, "RESET_A request")).includes("reset-0"));
 	assert.deepEqual(harness.branch(), before);
 	assert.equal(harness.appendCalls(), 0);
 	assert.equal(harness.abortCalls(), 0);

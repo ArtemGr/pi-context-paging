@@ -18,7 +18,7 @@ function registered(items: HistoryItem[]) {
 	const tools: ToolDefinition<any, any, any>[] = [];
 	const navigator = new HistoryNavigator(items);
 	registerContextPagingTools({ registerTool(tool) { tools.push(tool); } } as ExtensionAPI, {
-		isEnabled: () => true, snapshot: () => ({ allItems: items, navigator }),
+		snapshot: () => ({ allItems: items, navigator }),
 	});
 	return async (name: string, params: unknown): Promise<any> => {
 		const tool = tools.find((candidate) => candidate.name === name)!;

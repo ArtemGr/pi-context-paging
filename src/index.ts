@@ -269,7 +269,6 @@ export default function contextPagingExtension(
 	});
 
 	registerContextPagingTools(pi, {
-		isEnabled,
 		snapshot,
 	});
 

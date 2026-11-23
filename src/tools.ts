@@ -14,7 +14,6 @@ export type HistorySnapshot = {
 };
 
 export type ContextPagingToolDependencies = {
-	isEnabled(): boolean;
 	snapshot(ctx: ExtensionContext): HistorySnapshot;
 };
 
@@ -86,11 +85,6 @@ function readReply(items: readonly HistoryItem[], params: ContextOutputReadInput
 	return { ...reply, content: [...reply.content, { type: "image" as const, data: image.data, mimeType: image.mimeType }] };
 }
 
-function snapshot(dependencies: ContextPagingToolDependencies, ctx: ExtensionContext): HistorySnapshot {
-	if (!dependencies.isEnabled()) throw new Error("Context paging recovery tools are disabled.");
-	return dependencies.snapshot(ctx);
-}
-
 /** Registers the four public tools that recover paged session context. */
 export function registerContextPagingTools(
 	pi: ExtensionAPI,
@@ -102,7 +96,7 @@ export function registerContextPagingTools(
 		description: "search_history finds public recovery references in paged session history. Query previews show context around a matching search term, including public tool output. With load:true, it loads up to three items and lists unloadedHistoryIds without dropping references. Text replies are capped at 16 KiB. Large items return deferred parts and read handles, not full bodies. Use load_history or read_context_output to follow them.",
 		parameters: searchHistoryParameters,
 		async execute(_toolCallId, params: SearchHistoryInput, _signal, _onUpdate, ctx) {
-			const current = snapshot(dependencies, ctx);
+			const current = dependencies.snapshot(ctx);
 			const references = current.navigator.search(params);
 			if (!params.load) return boundedHistoryReply(undefined, references);
 			const historyIds = references.slice(0, 3).map((reference) => reference.historyId);
@@ -116,7 +110,7 @@ export function registerContextPagingTools(
 		description: "browse_history returns compact public recovery references around paged session history. Use load_history for public items or read_context_output for repeated output pages.",
 		parameters: browseHistoryParameters,
 		async execute(_toolCallId, params: HistoryBrowseInput, _signal, _onUpdate, ctx) {
-			const current = snapshot(dependencies, ctx);
+			const current = dependencies.snapshot(ctx);
 			return boundedHistoryReply(undefined, current.navigator.browse(params));
 		},
 	});
@@ -127,7 +121,7 @@ export function registerContextPagingTools(
 		description: "load_history returns public recovery items in requested order within a 16 KiB complete text reply. Items load whole, smallest first, while they fit; the rest return deferred parts and read handles. Follow readParts with read_context_output for additional parts. Image metadata has an explicit native attachment handle. Omitted assistant blocks keep their original contentIndex values.",
 		parameters: loadHistoryParameters,
 		async execute(_toolCallId, params: { historyIds: string[] }, _signal, _onUpdate, ctx) {
-			const current = snapshot(dependencies, ctx);
+			const current = dependencies.snapshot(ctx);
 			return boundedHistoryReply(current.navigator.load(params.historyIds));
 		},
 	});
@@ -138,7 +132,7 @@ export function registerContextPagingTools(
 		description: "read_context_output reads public history through a part handle or legacy source selector. Default text mode returns a JSON header block, then the page as a second text block: plain text for strings and for text blocks with only type and string text, exact JSON for other parts. Pages fill a complete reply capped at 16 KiB. While more remains, the header has next, the exact arguments for the next read. With source assistant, contentIndex may be omitted when the turn has exactly one public text block, or no text block and one public block. With source toolResult, toolCallId may be omitted when the turn has exactly one public tool result. mode:parts pages part descriptions; mode:image returns one native image attachment from an image handle, exempt from the text cap. Image data never becomes text. Private blocks and paging exchanges are unavailable.",
 		parameters: readContextOutputParameters,
 		async execute(_toolCallId, params: ContextOutputReadInput, _signal, _onUpdate, ctx) {
-			const current = snapshot(dependencies, ctx);
+			const current = dependencies.snapshot(ctx);
 			return readReply(current.allItems, params);
 		},
 	});

@@ -70,7 +70,6 @@ function assertPublic(value: unknown): void {
 function registered(items: readonly HistoryItem[]) {
 	const tools: ToolDefinition<any, any, any>[] = [];
 	registerContextPagingTools({ registerTool(tool) { tools.push(tool); } } as ExtensionAPI, {
-		isEnabled: () => true,
 		snapshot: () => ({ allItems: items, navigator: new HistoryNavigator(items) }),
 	});
 	return async (name: string, params: unknown) => {
