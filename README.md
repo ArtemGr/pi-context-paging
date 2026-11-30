@@ -395,6 +395,14 @@ Pi then summarizes the call but keeps its result, so the result has no call befo
 Paging leaves such results out of model requests when they directly follow a compaction or branch summary.
 The recovery tools still return them with their calls.
 
+Another extension's `context` handler can rewrite a saved assistant message before paging sees it.
+For example, pi-tool-display saves a label in thinking text and removes it before each model call.
+Paging still treats such a message as saved, and keeps it with its tool results, when its timestamp and complete list of tool-call IDs match exactly one saved assistant message.
+No other message sent to the model may have the same timestamp and tool-call IDs.
+The message must also keep its saved order relative to the messages that paging matches exactly.
+A rewrite that changes the timestamp or the tool-call IDs, or moves the message out of that order, is not recognized.
+Paging estimates the token cost of a rewritten message locally instead of using its measured cost.
+
 Duplicate, mismatched, and other orphan results still raise errors.
 
 **The cut point.** A request within the budget needs no cut and no notice.

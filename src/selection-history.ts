@@ -28,6 +28,11 @@ function cutBucket(message: AgentMessage): string {
 	return `${historyFallbackBucket(message)}\u0000${JSON.stringify(calls)}`;
 }
 
+/** The cut-provenance key of an assistant with tool calls; other messages have none. */
+export function toolCallSignature(message: AgentMessage): string | undefined {
+	return message.role === "assistant" && message.content.some(isToolCallBlock) ? cutBucket(message) : undefined;
+}
+
 /** Per-selection lookup; never retained by the cross-call cut state. */
 export class SelectionHistoryLookup {
 	private readonly identities = new Map<AgentMessage, string>();

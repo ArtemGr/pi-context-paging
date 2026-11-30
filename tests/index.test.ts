@@ -468,6 +468,96 @@ test("keeps persistent requests, outgoing instructions, and protected tool conti
 	assert.equal(harness.abortCalls(), 0);
 });
 
+test("keeps an active tool exchange whose saved assistant was rewritten by an earlier context handler", async () => {
+	const harness = createHarness();
+	const request = user("ACTIVE_REQUEST");
+	const thinkingCall = (thinking: string) => ({
+		role: "assistant" as const,
+		content: [
+			{ type: "thinking" as const, thinking, thinkingSignature: "{\"id\":\"rs_1\"}" },
+			{ type: "toolCall" as const, id: "relabelled-call", name: "read", arguments: { path: "src/file.ts" } },
+		],
+		timestamp: 0,
+	});
+	// pi-tool-display saves a display label in thinking text and strips it before each model call.
+	const saved = thinkingCall("\u001b[38;2;167;152;215mThinking:\u001b[39m **Reading the file**");
+	const outgoing = thinkingCall("**Reading the file**");
+	const toolResult = result("relabelled-call", "RELABELLED_RESULT");
+	harness.setBranch([entry("request", request), entry("call", saved), entry("result", toolResult)]);
+
+	const selection = await emit(harness, "context", { messages: [request, outgoing, toolResult] }) as any;
+
+	assert.equal(harness.abortCalls(), 0, harness.notifications.map(({ message }) => message).join("\n"));
+	assert.deepEqual(selection.messages, [request, outgoing, toolResult]);
+});
+
+test("a rewritten tool call moved out of saved order does not displace the newest unread result", async () => {
+	const harness = createHarness({
+		globalSettings: { contextPaging: { enabled: true, tokenBudget: 800 } },
+		projectTrusted: false,
+	});
+	const request = user("ACTIVE_REQUEST");
+	const thinkingCall = (id: string, thinking: string, timestamp: number) => ({
+		role: "assistant" as const,
+		content: [
+			{ type: "thinking" as const, thinking, thinkingSignature: `{"id":"rs_${id}"}` },
+			{ type: "toolCall" as const, id, name: "read", arguments: { path: `${id}.ts` } },
+		],
+		timestamp,
+	});
+	const label = "\u001b[38;2;167;152;215mThinking:\u001b[39m ";
+	const older = thinkingCall("older-call", `${label}**Older**`, 1);
+	const olderResult = result("older-call", `OLDER_RESULT ${"x".repeat(1_600)}`);
+	const newest = thinkingCall("newest-call", `${label}**Newest**`, 2);
+	const newestResult = result("newest-call", `NEWEST_RESULT ${"x".repeat(1_600)}`);
+	harness.setBranch([
+		entry("request", request), entry("older", older), entry("older-result", olderResult),
+		entry("newest", newest), entry("newest-result", newestResult),
+	]);
+	// An earlier handler strips the older label and moves that exchange after the newest one.
+	const movedOlder = thinkingCall("older-call", "**Older**", 1);
+
+	const selection = await emit(harness, "context", {
+		messages: [request, newest, newestResult, movedOlder, olderResult],
+	}) as any;
+
+	assert.equal(harness.abortCalls(), 0, harness.notifications.map(({ message }) => message).join("\n"));
+	assert.equal(hasMarker(selection.messages, "NEWEST_RESULT"), true, "the newest unread result reaches the model");
+});
+
+test("replaying a cut after turn completion keeps a rewritten call and its replaced result together", async () => {
+	const harness = createHarness({
+		globalSettings: { contextPaging: { enabled: true, tokenBudget: 1_200, trimToTokens: 450 } },
+		projectTrusted: false,
+	});
+	const at = (message: object, timestamp: number) => ({ ...message, timestamp });
+	const call = (id: string) => ({ type: "toolCall" as const, id, name: "read", arguments: { path: `${id}.ts` } });
+	const thinkingCall = (thinking: string) => ({ role: "assistant" as const, content: [{ type: "thinking" as const, thinking }, call("call-a")], timestamp: 4 });
+	const journal = [
+		at(user(`OLD_REQUEST ${"x".repeat(3_200)}`), 1), at(assistant("OLD_REPLY"), 2), at(user("ACTIVE_REQUEST"), 3),
+		thinkingCall("Thinking: reading A"), at(result("call-a", "ORIGINAL_A"), 5),
+		{ role: "assistant" as const, content: [call("call-b")], timestamp: 6 }, at(result("call-b", `RESULT_B ${"b".repeat(1_000)}`), 7),
+	];
+	// An earlier handler strips the thinking label, and the result A sent to the model differs from the saved one.
+	const outgoing = [...journal];
+	outgoing[3] = thinkingCall("reading A");
+	outgoing[4] = at(result("call-a", `REPLACEMENT_A ${"a".repeat(1_400)}`), 5);
+	const tail = [at(assistant("COMPLETED_REPLY"), 8), at(user("NEXT_REQUEST"), 9)];
+	const hasCallA = (messages: any[]) => messages.some((message) => message.role === "assistant"
+		&& message.content.some((block: any) => block.type === "toolCall" && block.id === "call-a"));
+	const hasResultA = (messages: any[]) => messages.some((message) => message.role === "toolResult" && message.toolCallId === "call-a");
+
+	harness.setBranch(journal.map((message, index) => entry(`entry-${index}`, message)));
+	const active = await emit(harness, "context", { messages: structuredClone(outgoing) }) as any;
+	assert.equal(hasResultA(active.messages), hasCallA(active.messages), "the active request keeps call A and result A paired");
+
+	harness.setBranch([...journal, ...tail].map((message, index) => entry(`entry-${index}`, message)));
+	const completed = await emit(harness, "context", { messages: structuredClone([...outgoing, ...tail]) }) as any;
+	assert.equal(harness.abortCalls(), 0, harness.notifications.map(({ message }) => message).join("\n"));
+	assert.equal(hasResultA(completed.messages), hasCallA(completed.messages), "the replayed cut keeps call A and result A paired");
+	assert.equal(hasMarker(completed.messages, "NEXT_REQUEST"), true);
+});
+
 test("uses measured anchors across repeated paged requests with a protected tool continuation", async () => {
 	const harness = createHarness({
 		globalSettings: { contextPaging: { enabled: true, tokenBudget: 400 } },

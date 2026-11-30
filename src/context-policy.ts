@@ -472,8 +472,18 @@ function applyCutFrontier(
 		const request = requestEnvelope(original.messages, 0, flags);
 		if (frontier.userHistoryId !== undefined && history.cutKey(request[0]!)?.historyId !== frontier.userHistoryId) return undefined;
 		const nextIndex = exchangeAt(original.messages, point.messageIndex!).nextIndex;
-		const trailing = original.messages.slice(request.length).filter((message) => outgoing.get(message));
-		const remaining = original.messages.slice(nextIndex).filter((message) => !outgoing.get(message));
+		// A saved call keeps its results with it, even outgoing-only replacements: they are evicted
+		// with an evicted call and stay in place after a surviving one, so no result is orphaned.
+		const savedCallIds = (messages: readonly AgentMessage[]) => new Set(messages.flatMap((message) =>
+			message.role === "assistant" && !outgoing.get(message) ? message.content.filter(isToolCallBlock).map((call) => call.id) : []));
+		const evictedCalls = savedCallIds(original.messages.slice(request.length, nextIndex));
+		const survivingCalls = savedCallIds(original.messages.slice(nextIndex));
+		const followsSavedCall = (message: AgentMessage, calls: ReadonlySet<string>) =>
+			message.role === "toolResult" && calls.has(message.toolCallId);
+		const trailing = original.messages.slice(request.length).filter((message) => outgoing.get(message)
+			&& !followsSavedCall(message, evictedCalls) && !followsSavedCall(message, survivingCalls));
+		const remaining = original.messages.slice(nextIndex)
+			.filter((message) => !outgoing.get(message) || followsSavedCall(message, survivingCalls));
 		const remainder: CompletedTurnUnit = { kind: "completedTurn", messages: [...request, ...remaining, ...trailing], anchorMessages: original.messages };
 		return { ...grouped, prefixes: [], completedTurns: [remainder, ...grouped.completedTurns.slice(point.completedIndex + 1)] };
 	}
