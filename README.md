@@ -75,13 +75,13 @@ The model decides when to search.
 From npm:
 
 ```sh
-pi install npm:@rochecompaan/pi-context-paging@0.3.11
+pi install npm:@rochecompaan/pi-context-paging@0.3.12
 ```
 
 From the GitHub release tag:
 
 ```sh
-pi install git:github.com/rochecompaan/pi-context-paging@v0.3.11
+pi install git:github.com/rochecompaan/pi-context-paging@v0.3.12
 ```
 
 After installation, restart Pi.
@@ -484,6 +484,15 @@ A successful manual compaction resets the cut point.
 
 Read [the architecture document](docs/architecture.md) for module and lifecycle details.
 
+## Changes in 0.3.12
+
+- `modelOverrides` sets `enabled`, `tokenBudget`, and `trimToTokens` per model, keyed by exact `provider/modelId`. Use it to turn paging off for a model that does not call the recovery tools.
+- Virtual models: a router can report the routed physical model from `route()` with the `context-paging:route` event. Paging then uses that model's context window for the request.
+- `/context-paging rotate [tokens]` trims to `trimToTokens`, or to `tokens`, on the next request, even when the context is within budget. Use it after a prompt cache goes cold. A rotation that removes nothing now says whether the context is already below the target or nothing older can be removed.
+- Paging no longer aborts when another extension's `context` handler rewrites a saved assistant message, for example by removing thinking text. The timestamp and tool-call IDs must stay the same.
+- Paging no longer aborts when a compaction runs during a tool call and leaves a result without its call. It leaves that result out of model requests. The recovery tools still return it.
+- The session projection and message token costs are cached across requests, so each request does less work in long sessions.
+
 ## Changes in 0.3.11
 
 - `load_history`, and `search_history` with `load: true`, return items whole, smallest first, while they fit the 16 KiB reply. Before, every item over 4 KiB came back as parts.
@@ -667,7 +676,7 @@ pi update --extensions
 Remove the package:
 
 ```sh
-pi remove npm:@rochecompaan/pi-context-paging@0.3.11
+pi remove npm:@rochecompaan/pi-context-paging@0.3.12
 ```
 
 ## License
