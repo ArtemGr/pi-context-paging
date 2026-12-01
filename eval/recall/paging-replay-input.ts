@@ -34,7 +34,8 @@ export function equalPrivate(left: unknown, right: unknown): boolean {
 }
 
 const nested = new Set(["ctx.sessionManager", "ctx.ui", "ctx.modelRegistry"]);
-const effects = new Set(["ctx.ui.notify"]);
+// Effects run when recorded and are only compared on replay, so a restored session is not written twice.
+const effects = new Set(["ctx.ui.notify", "pi.appendEntry"]);
 
 /** Records exactly the host reads the real handler uses, including call arguments. */
 export function recordFacade<T extends object>(target: T, root: string, input: ReplayInputs): T {

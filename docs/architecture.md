@@ -192,6 +192,22 @@ These values are estimates, not exact provider token counts for the reduced requ
 The final outgoing request is recorded only after successful selection, including stateless provenance-fallback calls.
 Accounting fallback alone does not reset cut state.
 
+## Reply limit after a smaller request
+
+Pi caps the reply from the usage saved on one kept assistant reply plus estimates of the messages after it.
+That usage was measured on the request that produced the reply, so it still counts messages that paging or an earlier handler later removed.
+`index.ts` registers a `context_with_system` handler. With paging on, the `context` handler has either selected the request or aborted it, so the handler aligns usage. With paging off it aligns against no records, which only totals the request so the reply still gets a record.
+Pi runs it after every `context` handler and sends its output as returned, so it sees system messages and changing usage does not move them.
+`request-usage.ts` sizes each message as Pi sends it, through `convertToLlm`. Excluded `!!` output, error and aborted replies (which `transformMessages` drops), images (which `images.blockImages` can replace later) and thinking (which many providers leave out of earlier turns) count as zero.
+System messages are counted once, as the merged head `getCurrentSystemMessage` builds. Most providers always send that form, and Pi switches to it after the first trim, so counting system messages in place would make a replaced section or removed tool look like removed history.
+In the outgoing copy, each kept reply's usage is lowered by how much the messages before it shrank since it was measured. No usage is raised.
+The same pass totals the request. `message_end` records that total against the reply's timestamp, for replies whose usage Pi may read.
+`RequestSizes` keeps up to 256 records in memory, and `index.ts` saves each one as a `context-paging-request-size` custom entry. Pi calls extension `message_end` handlers before it saves the reply, so the entry precedes its reply.
+Session start and tree navigation reload the records from the active branch. Model, route and compaction resets keep them, and the size waiting for a streaming reply, because they describe what was sent, not the active model. Pi allows a model switch while a reply streams.
+A timestamp shared by two replies, in the request or the records, identifies neither. A reply without a record keeps its measured usage, which can leave the cap too small but never too large.
+These are the only session entries paging writes. History projection ignores custom entries.
+The session and the usage tracker keep measured usage. A failure in this step warns and sends measured usage.
+
 ## Read-only session stats
 
 `stats.ts` reads all raw session entries through `getEntries()`, not the active or paged projection.

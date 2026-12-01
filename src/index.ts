@@ -18,6 +18,7 @@ import { HistoryNavigator } from "./navigator.ts";
 import { registerContextPagingTools, type HistorySnapshot } from "./tools.ts";
 import { contextPagingStats, reportedInputTokens, type InputTokenCount } from "./stats.ts";
 import { modelKey, requestLimits, RouteReports, type RequestLimits } from "./routed-model.ts";
+import { alignUsageWithRequest, measuredReply, NO_RECORDS, REQUEST_SIZE_ENTRY, RequestSizes } from "./request-usage.ts";
 
 import {
 	resolveContextPagingSettings,
@@ -139,6 +140,10 @@ export default function contextPagingExtension(
 	let projectionWatermark: ProjectionWatermark | undefined;
 	let latestInput: InputTokenCount | undefined;
 	let pendingRotation: { trimToTokens?: number } | undefined;
+	// Size of each request sent, keyed by the reply it produced. Saved in the session and reloaded on
+	// session start and tree navigation, so a restart keeps exact sizes.
+	const requestSizes = new RequestSizes();
+	let pendingSentTokens: number | undefined;
 	const routeReports = new RouteReports(pi);
 	let limitsKey: string | undefined;
 	const warnedSettingPairs = new Set<string>();
@@ -149,6 +154,8 @@ export default function contextPagingExtension(
 		projectionWatermark = undefined;
 		latestInput = undefined;
 		pendingRotation = undefined;
+		// Recorded sizes, and the size waiting for a streaming reply, stay: they describe what was sent,
+		// whichever model is active. Pi allows a model switch while a reply streams.
 	};
 	const warnAboutTrimTarget = (ctx: ExtensionContext) => {
 		const { tokenBudget, trimToTokens, trimToTokensExplicit } = modelSettings();
@@ -177,9 +184,8 @@ export default function contextPagingExtension(
 	let omittedFailureEntries = new Set<string>();
 	let canonicalSessionMessages: AgentMessage[] | undefined;
 	let restoredInterruptedEntryIds = new Set<string>();
-	const refresh = (ctx: ExtensionContext, restoring = false): HistoryItem[] => {
+	const refresh = (ctx: ExtensionContext, restoring = false, branch: readonly SessionEntry[] = ctx.sessionManager.getBranch()): HistoryItem[] => {
 		if (restoring) restoredInterruptedEntryIds = new Set();
-		const branch = ctx.sessionManager.getBranch();
 		const edits = branchEdits(branch);
 		if (edits.invalidating.some((id) => !invalidatingBranchEntries.has(id))) resetPagingState();
 		// The omitted response was never sent, so the cut stands. Pi's usage status estimates
@@ -216,14 +222,27 @@ export default function contextPagingExtension(
 		}
 		return { allItems, navigator };
 	};
-	const refreshSafely = (ctx: ExtensionContext, restoring = false) => {
+	const refreshSafely = (ctx: ExtensionContext, restoring = false, branch?: readonly SessionEntry[]) => {
 		try {
-			refresh(ctx, restoring);
+			refresh(ctx, restoring, branch);
 		} catch (error) {
 			usageTracker.clear();
 			canonicalSessionMessages = undefined;
 			ctx.ui.notify(`Context paging navigation is unavailable: ${errorMessage(error)}`, "error");
 		}
+	};
+
+	/** Reloads request sizes and history from one read of the active branch. */
+	const restore = (ctx: ExtensionContext) => {
+		let branch: SessionEntry[] | undefined;
+		try {
+			branch = ctx.sessionManager.getBranch();
+			requestSizes.load(branch);
+		} catch {
+			// Without records, replies keep their measured usage, which is safe.
+			requestSizes.load([]);
+		}
+		refreshSafely(ctx, true, branch);
 	};
 
 	pi.registerCommand("context-paging", {
@@ -310,7 +329,7 @@ export default function contextPagingExtension(
 			publishStatus(ctx);
 		}
 		warnAboutSettingProblems(ctx);
-		refreshSafely(ctx, true);
+		restore(ctx);
 	});
 	pi.on("session_shutdown", (_event, ctx) => {
 		routeReports.close();
@@ -321,7 +340,15 @@ export default function contextPagingExtension(
 	});
 	// A request that ends before the context hook, such as a failed route, ends here.
 	pi.on("message_end", (event) => {
-		if (event.message.role === "assistant") routeReports.close();
+		if (event.message.role !== "assistant") return;
+		routeReports.close();
+		const tokens = pendingSentTokens;
+		pendingSentTokens = undefined;
+		// Record only replies whose usage Pi may read.
+		if (tokens === undefined || !measuredReply(event.message)) return;
+		const size = { replyTimestamp: event.message.timestamp, tokens };
+		requestSizes.record(size);
+		pi.appendEntry(REQUEST_SIZE_ENTRY, size);
 	});
 	pi.on("agent_end", () => {
 		routeReports.close();
@@ -336,7 +363,7 @@ export default function contextPagingExtension(
 		resetPagingState();
 		invalidatingBranchEntries = new Set();
 		omittedFailureEntries = new Set();
-		refreshSafely(ctx, true);
+		restore(ctx);
 	});
 	pi.on("model_select", (event, ctx) => {
 		routeReports.close();
@@ -353,6 +380,7 @@ export default function contextPagingExtension(
 	pi.on("context", (event, ctx) => {
 		// Take the report even when disabled, so it cannot apply to a later request.
 		const routeReport = routeReports.take(modelKey(ctx.model));
+		pendingSentTokens = undefined;
 		if (!isEnabled()) return;
 		warnAboutTrimTarget(ctx);
 
@@ -428,6 +456,24 @@ export default function contextPagingExtension(
 			ctx.abort();
 			ctx.ui.notify(`Context paging aborted this provider call: ${errorMessage(error)}`, "error");
 			return { messages: event.messages };
+		}
+	});
+	// Pi caps the reply from kept assistant usage, which can still count messages that paging or an
+	// earlier handler removed. This runs after every `context` handler and sees the system messages,
+	// and Pi sends its output as returned, so lowering usage cannot move system messages.
+	// Sizes are recorded even with paging off, so a later trim can lower usage measured meanwhile.
+	pi.on("context_with_system", (event, ctx) => {
+		// With paging on, the `context` handler either selected this request or aborted it.
+		const enabled = isEnabled();
+		try {
+			const aligned = alignUsageWithRequest(event.messages, enabled ? requestSizes : NO_RECORDS);
+			pendingSentTokens = aligned.sentTokens;
+			return aligned.messages === event.messages ? undefined : { messages: aligned.messages };
+		} catch (error) {
+			// The request is still valid with measured usage; only the reply room stays as Pi sets it.
+			pendingSentTokens = undefined;
+			if (enabled) ctx.ui.notify(`Context paging could not adjust the reply limit: ${errorMessage(error)}`, "warning");
+			return undefined;
 		}
 	});
 	pi.on("session_before_compact", async (event) => {

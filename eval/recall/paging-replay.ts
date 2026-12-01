@@ -81,7 +81,7 @@ export function createPagingReplay(settings: ContextPagingSettingsSources): Pagi
 						observe("tool", tool.name, { id, args, signal }, ctx,
 							(event, host) => tool.execute(event.id, event.args, event.signal, update, host)) as any });
 				};
-				if (property === "getActiveTools" || property === "getAllTools") {
+				if (property === "getActiveTools" || property === "getAllTools" || property === "appendEntry") {
 					const api = activeApi ?? target;
 					return api[property].bind(api);
 				}

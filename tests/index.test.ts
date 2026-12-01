@@ -4,9 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
-	buildSessionProjection, estimateTokens,
+	buildSessionProjection, convertToLlm, estimateTokens,
 	type RegisteredCommand, type SessionBeforeForkEvent, type SessionBeforeSwitchEvent, type SessionBeforeTreeEvent,
 } from "@earendil-works/pi-coding-agent";
+import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
+import { clampMaxTokensToContext } from "@earendil-works/pi-ai/api/simple-options";
+import { estimateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { ContextCutState } from "../src/context-cut.ts";
 import { ContextUsageTracker } from "../src/context-usage.ts";
 import { fixtureFromEntries, pagingFixture, type PagingFixture } from "./fixtures/context-cut.ts";
@@ -49,6 +52,10 @@ const result = (toolCallId: string, text: string) => ({
 	isError: false,
 	timestamp: 0,
 });
+const at = <T extends object>(message: T, timestamp: number) => ({ ...message, timestamp });
+/** What a message adds to the provider request, as Pi's reply cap counts it. */
+const sentCost = (messages: readonly object[]) =>
+	convertToLlm(messages as any).reduce((total, message) => total + estimateTokens(message), 0);
 const entry = (id: string, message: object) => ({
 	id,
 	type: "message" as const,
@@ -92,7 +99,10 @@ function createHarness(settings: Settings | null = { globalSettings: {}, project
 		},
 		registerCommand(name: string, command: Omit<RegisteredCommand, "name" | "sourceInfo">) { commands.set(name, command); },
 		registerTool(tool: any) { tools.push(tool); },
-		appendEntry() { appends++; },
+		appendEntry(customType: string, data: unknown) {
+			appends++;
+			branch = [...branch, { type: "custom", id: `custom-${appends}`, customType, data }];
+		},
 		getActiveTools: () => activeTools,
 		getAllTools: () => [
 			{ name: "small", description: "small active tool", parameters: { type: "object" } },
@@ -256,6 +266,7 @@ test("registers only paging lifecycle handlers", () => {
 	assert.deepEqual([...harness.handlers.keys()].sort(), [
 		"agent_end",
 		"context",
+		"context_with_system",
 		"message_end",
 		"model_select",
 		"session_before_compact",
@@ -556,6 +567,416 @@ test("replaying a cut after turn completion keeps a rewritten call and its repla
 	assert.equal(harness.abortCalls(), 0, harness.notifications.map(({ message }) => message).join("\n"));
 	assert.equal(hasResultA(completed.messages), hasCallA(completed.messages), "the replayed cut keeps call A and result A paired");
 	assert.equal(hasMarker(completed.messages, "NEXT_REQUEST"), true);
+});
+
+// The reply was measured while the old request was still in context, so its usage counts it.
+const staleUsage = () => Object.freeze({ input: 1_100, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 1_150 });
+const usageOf = (tokens: number) => Object.freeze({ input: tokens - 50, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: tokens });
+const SYSTEM = Object.freeze({ role: "system" as const, content: "SYSTEM_PROMPT", timestamp: 0 });
+const piEstimate = (messages: readonly object[]) => estimateContextTokens(convertToLlm(messages as any)).tokens;
+const pagingSettings = (tokenBudget: number, trimToTokens: number) =>
+	({ globalSettings: { contextPaging: { enabled: true, tokenBudget, trimToTokens } }, projectTrusted: false });
+
+/**
+ * Runs one request through both hooks as Pi's runner does: `context` sees the request without system
+ * messages, and Pi restores them afterwards. When the handler returned different message objects, Pi
+ * keeps one combined system message at the head. `context_with_system` then sees the full request.
+ * Returns the full request.
+ */
+async function send(harness: ReturnType<typeof createHarness>, full: readonly any[]) {
+	const visible = full.filter((message) => message.role !== "system");
+	const returned = (await emit(harness, "context", { messages: visible }) as any)?.messages ?? visible;
+	const same = returned.length === visible.length && returned.every((message: any, index: number) => message === visible[index]);
+	const head = getCurrentSystemMessage(full as any);
+	const restored = same ? [...full] : head ? [head, ...returned] : returned;
+	const sent = (await emit(harness, "context_with_system", { messages: restored }) as any)?.messages ?? restored;
+	assert.equal(harness.abortCalls(), 0, harness.notifications.map(({ message }) => message).join("\n"));
+	return sent;
+}
+
+const saveBranch = (harness: ReturnType<typeof createHarness>, messages: readonly object[]) =>
+	harness.setBranch(messages.map((message, index) => entry(`entry-${index}`, message)));
+
+/** Ends a reply as Pi does: extensions see `message_end` first, then Pi saves the message. */
+async function endReply(harness: ReturnType<typeof createHarness>, reply: object) {
+	await emit(harness, "message_end", { type: "message_end", message: reply });
+	harness.setBranch([...harness.branch(), entry(`reply-${harness.branch().length}`, reply)]);
+}
+
+/** Sends `first`, ends `reply` for it, then sends `second` in the same session. */
+async function afterMeasuredReply(first: readonly object[], reply: any, second: readonly object[], budget = [50_000, 40_000]) {
+	const harness = createHarness(pagingSettings(budget[0]!, budget[1]!));
+	saveBranch(harness, first);
+	const firstSent = await send(harness, first);
+	await endReply(harness, reply);
+	const sent = await send(harness, second) as any[];
+	return { harness, firstSent, sent };
+}
+
+/** Starts a new process on a saved branch, as after a restart. */
+async function restart(branch: readonly object[], budget: readonly number[]) {
+	const harness = createHarness(pagingSettings(budget[0]!, budget[1]!));
+	harness.setBranch([...branch]);
+	await emit(harness, "session_start", { type: "session_start", reason: "resume" });
+	return harness;
+}
+
+const TRIM_BUDGET = [1_500, 1_000];
+
+/** A measured reply, then a request that paging trims. */
+async function recordedTrim(t: any, beforeReply: readonly object[] = []) {
+	const records = t.mock.method(ContextUsageTracker.prototype, "recordSelection");
+	const first = [
+		SYSTEM, at(user(`OLD_REQUEST ${"x".repeat(4_000)}`), 1), at(assistant("OLD_REPLY"), 2),
+		...beforeReply, at(user("MID_REQUEST"), 4),
+	];
+	const reply = at(assistant("MID_REPLY", usageOf(1_350)), 5);
+	const second = [...first, reply, at(user(`NEW_REQUEST ${"n".repeat(2_000)}`), 6)];
+	const { harness, firstSent, sent } = await afterMeasuredReply(first, reply, second, TRIM_BUDGET);
+	assert.equal(hasMarker(firstSent, "OLD_REQUEST"), true, "the first request fits the budget");
+	assert.equal(hasMarker(sent, "OLD_REQUEST"), false, "paging trims the old request");
+	const kept = sent.findIndex((message: any) => marker(message) === "MID_REPLY");
+	assert.ok(kept > 0, "the measured reply is kept");
+	const removed = sentCost(firstSent) - sentCost(sent.slice(0, kept));
+	const recorded = records.mock.calls.at(-1)!.arguments[0] as any[];
+	return { harness, second, reply, sent, recorded, removed, trailing: sentCost(sent.slice(kept + 1)) };
+}
+
+test("after a trim, a recorded reply is lowered by exactly the history removed since it was measured", async (t) => {
+	const { reply, sent, recorded, removed, trailing } = await recordedTrim(t);
+
+	assert.ok(removed > 700, `removed ${removed}`);
+	assert.equal(piEstimate(sent), 1_350 - removed + trailing);
+	assert.deepEqual(reply.usage, usageOf(1_350), "the saved message keeps its measured usage");
+	const tracked = recorded.find((message) => marker(message) === "MID_REPLY");
+	assert.deepEqual(tracked.usage, usageOf(1_350), "the usage tracker records the measured usage");
+});
+
+test("after a trim, output left out of the provider request takes no room from the reply", async (t) => {
+	const shell = {
+		role: "bashExecution" as const, command: "cat notes.txt", output: "s".repeat(600), exitCode: 0,
+		cancelled: false, truncated: false, excludeFromContext: true, timestamp: 4,
+	};
+	const withShell = convertToLlm((await recordedTrim(t, [shell])).sent);
+	const without = convertToLlm((await recordedTrim(t)).sent);
+
+	const sent = estimateContextTokens(without).tokens;
+	assert.equal(estimateContextTokens(withShell).tokens, sent, "Pi counts only what reaches the provider");
+	const model = { contextWindow: sent + 8_000 } as any;
+	assert.equal(clampMaxTokensToContext(model, { messages: withShell } as any, 16_384), 8_000 - 4_096);
+});
+
+test("request sizes are saved in the session, so a restart sends what a live session sends", async (t) => {
+	const { harness, second, sent } = await recordedTrim(t);
+	const records = harness.branch().filter((item: any) => item.type === "custom");
+	assert.deepEqual(records.map((item: any) => item.customType), ["context-paging-request-size"]);
+
+	const restarted = await restart(harness.branch(), TRIM_BUDGET);
+	const trimmed = await send(restarted, second);
+	assert.deepEqual(trimmed, sent);
+
+	// This reply is measured on a request paging had already trimmed. After a restart it must be
+	// lowered only by what shrank since, not by the earlier trim a second time.
+	const reply = at(assistant("NEW_REPLY", usageOf(900)), 7);
+	await endReply(restarted, reply);
+	const next = [...second, reply, at(user("FOLLOW_UP"), 8)];
+	const live = await send(restarted, next);
+	const reloaded = await restart(restarted.branch(), TRIM_BUDGET);
+	const again = await send(reloaded, next);
+	assert.deepEqual(again, live);
+	const kept = again.findIndex((message: any) => marker(message) === "NEW_REPLY");
+	const shrunk = sentCost(trimmed) - sentCost(again.slice(0, kept));
+	assert.ok(shrunk >= 0);
+	assert.equal(piEstimate(again), 900 - shrunk + sentCost(again.slice(kept + 1)));
+});
+
+test("a system change before the reply is not mistaken for removed history", async () => {
+	// Pi sends system messages merged into one head, so the replaced section text was never measured.
+	const system = { ...SYSTEM, sections: { project_context: `CONTEXT ${"p".repeat(8_000)}` } };
+	const patch = { role: "system" as const, content: "", sections: { project_context: "CONTEXT short" }, timestamp: 3 };
+	const first = [
+		system, at(user(`OLD_REQUEST ${"x".repeat(4_000)}`), 1), at(assistant("OLD_REPLY"), 2), patch, at(user("MID_REQUEST"), 4),
+	];
+	const merged = (messages: readonly any[]) => {
+		const head = getCurrentSystemMessage(messages as any);
+		return (head ? estimateTokens(head as any) : 0) + sentCost(messages.filter((message) => message.role !== "system"));
+	};
+	const harness = createHarness(pagingSettings(TRIM_BUDGET[0]!, TRIM_BUDGET[1]!));
+	saveBranch(harness, first);
+	const firstSent = await send(harness, first);
+	assert.equal(firstSent.filter((message: any) => message.role === "system").length, 2, "the first request keeps system messages in place");
+	const reply = at(assistant("MID_REPLY", usageOf(merged(firstSent))), 5);
+	await endReply(harness, reply);
+	const sent = await send(harness, [...first, reply, at(user(`NEW_REQUEST ${"n".repeat(2_000)}`), 6)]);
+	assert.equal(hasMarker(sent, "OLD_REQUEST"), false, "paging trims the old request");
+
+	const kept = sent.findIndex((message: any) => marker(message) === "MID_REPLY");
+	assert.equal(sent[kept].usage.totalTokens, merged(sent.slice(0, kept)), "usage matches the merged prefix that is sent");
+});
+
+test("sizes recorded while paging was off let a later trim lower usage", async () => {
+	const harness = createHarness(pagingSettings(TRIM_BUDGET[0]!, TRIM_BUDGET[1]!));
+	await runPagingCommand(harness, "off");
+	const first = [
+		SYSTEM, at(user(`OLD_REQUEST ${"x".repeat(4_000)}`), 1), at(assistant("OLD_REPLY"), 2), at(user("MID_REQUEST"), 3),
+	];
+	saveBranch(harness, first);
+	const firstSent = await send(harness, first);
+	assert.deepEqual(firstSent, first, "paging off leaves the request unchanged");
+	const reply = at(assistant("MID_REPLY", usageOf(1_350)), 5);
+	await endReply(harness, reply);
+	assert.equal(harness.branch().filter((item: any) => item.type === "custom").length, 1, "the size is saved while paging is off");
+
+	await runPagingCommand(harness, "on");
+	const sent = await send(harness, [...first, reply, at(user(`NEW_REQUEST ${"n".repeat(2_000)}`), 6)]);
+	assert.equal(hasMarker(sent, "OLD_REQUEST"), false, "paging trims the old request");
+	const kept = sent.findIndex((message: any) => marker(message) === "MID_REPLY");
+	const removed = sentCost(firstSent) - sentCost(sent.slice(0, kept));
+	assert.ok(removed > 700, `removed ${removed}`);
+	assert.equal(piEstimate(sent), 1_350 - removed + sentCost(sent.slice(kept + 1)));
+});
+
+test("an aborted reply that providers drop earns no room when paging removes it", async () => {
+	const harness = createHarness(pagingSettings(50_000, 40_000));
+	await runPagingCommand(harness, "off");
+	const partial = at({ ...assistant(`PARTIAL ${"a".repeat(24_000)}`, usageOf(0), "aborted") }, 2);
+	const first = [SYSTEM, at(user("FIRST"), 1), partial, at(user("RETRY"), 3)];
+	saveBranch(harness, first);
+	await send(harness, first);
+	const reply = at(assistant("REPLY", usageOf(1_000)), 4);
+	await endReply(harness, reply);
+
+	await runPagingCommand(harness, "on");
+	const sent = await send(harness, [...first, reply, at(user("NEXT_REQUEST"), 5)]);
+	assert.equal(hasMarker(sent, "PARTIAL"), false, "paging leaves out the aborted reply");
+	assert.equal(sent.find((message: any) => marker(message) === "REPLY"), reply, "usage stays measured");
+});
+
+test("thinking from an earlier turn earns no room when it is removed", async () => {
+	const thought = at({
+		role: "assistant" as const, stopReason: "stop", usage: usageOf(100),
+		content: [{ type: "thinking" as const, thinking: "t".repeat(8_000) }, { type: "text" as const, text: "OLD_REPLY" }],
+	}, 2);
+	const first = [SYSTEM, at(user("OLD_REQUEST"), 1), thought, at(user("MID_REQUEST"), 3)];
+	const reply = at(assistant("MID_REPLY", usageOf(1_000)), 4);
+	const next = at(user("NEXT_REQUEST"), 5);
+	// An earlier handler deletes the old turn; only its text was measured.
+	const { sent } = await afterMeasuredReply(first, reply, [SYSTEM, at(user("MID_REQUEST"), 3), reply, next]);
+	const textOnly = { ...thought, content: [thought.content[1]] };
+	const removed = sentCost([first[1]!]) + estimateTokens(textOnly as any);
+	assert.equal(piEstimate(sent), 1_000 - removed + estimateTokens(next as any));
+});
+
+test("a model switch while a reply streams keeps that reply's size", async () => {
+	const harness = createHarness(pagingSettings(50_000, 40_000));
+	const request = [SYSTEM, at(user("PROMPT"), 1)];
+	saveBranch(harness, request);
+	await send(harness, request);
+	await emit(harness, "model_select", {});
+	await endReply(harness, at(assistant("REPLY", usageOf(500)), 2));
+	assert.deepEqual(harness.branch().filter((item: any) => item.type === "custom").map((item: any) => item.data.replyTimestamp), [2]);
+});
+
+test("a timestamp recorded twice in the session gives that reply no size", async (t) => {
+	const { harness, second, reply } = await recordedTrim(t);
+	const record = harness.branch().find((item: any) => item.type === "custom");
+	const restarted = await restart([...harness.branch(), { ...record, id: "duplicate-record" }], TRIM_BUDGET);
+	const sent = await send(restarted, second);
+	assert.equal(sent.find((message: any) => marker(message) === "MID_REPLY"), reply);
+});
+
+test("every recorded reply is lowered, not only the newest", async () => {
+	const oldRequest = at(user(`OLD_REQUEST ${"o".repeat(4_000)}`), 1);
+	const first = [SYSTEM, oldRequest, at(user("FIRST"), 2)];
+	const firstReply = at(assistant("FIRST_REPLY", usageOf(1_100)), 3);
+	const second = [...first, firstReply, at(user("SECOND"), 4)];
+	const secondReply = at(assistant("SECOND_REPLY", usageOf(1_200)), 5);
+	const next = at(user("NEXT_REQUEST"), 6);
+	const harness = createHarness(pagingSettings(50_000, 40_000));
+	saveBranch(harness, first);
+	await send(harness, first);
+	await endReply(harness, firstReply);
+	await send(harness, second);
+	await endReply(harness, secondReply);
+	// An earlier handler deletes the old request before both replies.
+	const sent = await send(harness, [SYSTEM, ...second.slice(2), secondReply, next]);
+	const removed = estimateTokens(oldRequest as any);
+	assert.equal(sent.find((message: any) => marker(message) === "FIRST_REPLY").usage.totalTokens, 1_100 - removed);
+	assert.equal(sent.find((message: any) => marker(message) === "SECOND_REPLY").usage.totalTokens, 1_200 - removed);
+});
+
+test("past the record limit, the oldest sizes are dropped and the newest kept", async (t) => {
+	const { harness, second, sent } = await recordedTrim(t);
+	const record = harness.branch().find((item: any) => item.type === "custom");
+	// Older records for replies not in the request, saved before the real one.
+	const older = Array.from({ length: 300 }, (_, index) => ({
+		...record, id: `older-${index}`, data: { replyTimestamp: 1_000_000 + index, tokens: 1 },
+	}));
+	const restarted = await restart([...older, ...harness.branch()], TRIM_BUDGET);
+	assert.deepEqual(await send(restarted, second), sent, "the newest record still lowers usage");
+});
+
+test("request sizes survive a model switch", async () => {
+	const prompt = at(user(`SKILL_PROMPT ${"k".repeat(8_000)}`), 1);
+	const reply = at(assistant("SKILL_REPLY", usageOf(2_500)), 2);
+	const next = at(user("NEXT_REQUEST"), 3);
+	const stub = { ...prompt, content: "SKILL_PROMPT [stubbed]" };
+	const harness = createHarness(pagingSettings(50_000, 40_000));
+	saveBranch(harness, [SYSTEM, prompt]);
+	const first = await send(harness, [SYSTEM, prompt]);
+	await endReply(harness, reply);
+	await emit(harness, "model_select", {});
+	const sent = await send(harness, [SYSTEM, stub, reply, next]);
+	assert.equal(piEstimate(sent), 2_500 - (sentCost(first) - sentCost([SYSTEM, stub])) + sentCost([next]));
+});
+
+test("a reply without a recorded size keeps its measured usage", async () => {
+	// A session saved before paging recorded sizes: an earlier handler stubs the prompt, and saved
+	// system messages that the `context` event leaves out were sent too.
+	const prompt = user(`SKILL_PROMPT ${"k".repeat(8_000)}`);
+	const reply = assistant("SKILL_REPLY", staleUsage());
+	const next = user("NEXT_REQUEST");
+	const stub = { ...prompt, content: "SKILL_PROMPT [stubbed]" };
+	const bigSystem = { ...SYSTEM, content: `SYSTEM_PROMPT ${"y".repeat(2_000)}` };
+	const harness = await restart([bigSystem, prompt, reply, next].map((message, index) => entry(`entry-${index}`, message)), [10_000, 8_000]);
+	const sent = await send(harness, [bigSystem, stub, reply, next]);
+	assert.equal(sent[2], reply);
+});
+
+test("measured usage never rises when an earlier handler adds messages before the reply", async () => {
+	const prompt = at(user("PROMPT"), 1);
+	const lowReply = at(assistant("REPLY", usageOf(60)), 2);
+	const injected = at(user(`INJECTED ${"i".repeat(2_000)}`), 1);
+	const next = at(user("NEXT_REQUEST"), 3);
+	const { sent } = await afterMeasuredReply([SYSTEM, prompt], lowReply, [SYSTEM, prompt, injected, lowReply, next]);
+	assert.equal(sent[3], lowReply);
+});
+
+test("lowering usage keeps system messages where they were", async () => {
+	const prompt = at(user(`SKILL_PROMPT ${"k".repeat(8_000)}`), 1);
+	const update = at({ role: "system" as const, content: "SYSTEM_UPDATE", timestamp: 0 }, 2);
+	const reply = at(assistant("SKILL_REPLY", usageOf(2_500)), 3);
+	const next = at(user("NEXT_REQUEST"), 4);
+	// An earlier handler stubs the prompt in place, so the `context` event keeps its message objects.
+	const stub = { ...prompt, content: "SKILL_PROMPT [stubbed]" };
+	const { sent } = await afterMeasuredReply([SYSTEM, prompt, update], reply, [SYSTEM, stub, update, reply, next]);
+
+	assert.deepEqual(sent.map((message: any) => message.role), ["system", "user", "system", "assistant", "user"]);
+	assert.ok(sent[3].usage.totalTokens < 2_500, "the reply's usage is lowered");
+});
+
+test("a reply whose timestamp is not unique keeps its measured usage", async () => {
+	const first = at(user("FIRST"), 1);
+	const firstReply = at(assistant("FIRST_REPLY", staleUsage()), 5);
+	const second = at(user(`SECOND ${"s".repeat(4_000)}`), 6);
+	const secondReply = at(assistant("SECOND_REPLY", usageOf(1_400)), 5);
+	const next = at(user("NEXT_REQUEST"), 7);
+	const stub = { ...second, content: "SECOND [stubbed]" };
+	// The recorded size belongs to the second reply, but its timestamp also matches the first.
+	const { sent } = await afterMeasuredReply(
+		[SYSTEM, first, firstReply, second], secondReply, [SYSTEM, first, firstReply, stub, secondReply, next],
+	);
+	assert.equal(sent[2], firstReply);
+	assert.equal(sent[4], secondReply);
+});
+
+test("a failure while lowering usage warns and sends measured usage", async () => {
+	const harness = createHarness(pagingSettings(10_000, 8_000));
+	const reply = at(assistant("REPLY", staleUsage()), 2);
+	const messages = [SYSTEM, at(user("PROMPT"), 1), reply, at(user("NEXT_REQUEST"), 3)];
+	saveBranch(harness, messages);
+	await emit(harness, "context", { messages: messages.slice(1) });
+	// A later handler left a malformed message that paging cannot size.
+	const result = await emit(harness, "context_with_system", { messages: [...messages, { role: "user", content: null, timestamp: 4 }] });
+
+	assert.equal(result, undefined, "Pi sends the request as it was");
+	assert.equal(harness.abortCalls(), 0);
+	assert.ok(harness.notifications.some(({ message, level }) => level === "warning" && message.includes("reply limit")));
+});
+
+test("measured usage is lowered by exactly what an earlier handler removed before the reply", async () => {
+	const oldRequest = at(user(`OLD_REQUEST ${"o".repeat(4_000)}`), 1);
+	const oldReply = at(assistant("OLD_REPLY"), 2);
+	const shell = {
+		role: "bashExecution" as const, command: "cat notes.txt", output: "s".repeat(4_000), exitCode: 0,
+		cancelled: false, truncated: false, excludeFromContext: true, timestamp: 3,
+	};
+	const request = at(user("MID_REQUEST"), 4);
+	const measured = usageOf(5_050);
+	const reply = at(assistant("MID_REPLY", measured), 5);
+	const next = at(user("NEXT_REQUEST"), 6);
+	const first = [SYSTEM, oldRequest, oldReply, shell, request];
+
+	// An earlier handler deletes the old turn: the rest is an exact subsequence of the saved session.
+	const deleted = (await afterMeasuredReply(first, reply, [SYSTEM, shell, request, reply, next])).sent;
+	const removed = estimateTokens(oldRequest as any) + estimateTokens(oldReply as any);
+	// The `!!` output was left out of the measured request too, so it must not be subtracted again.
+	assert.equal(piEstimate(deleted), 5_050 - removed + estimateTokens(next as any));
+	assert.deepEqual(reply.usage, measured, "the saved reply keeps its measured usage");
+
+	// Messages added after the reply leave the measured prefix, and so its usage, alone.
+	const added = at(user(`ADDED_AFTER ${"a".repeat(400)}`), 6);
+	const appended = (await afterMeasuredReply(first, reply, [...first, reply, added, next])).sent;
+	assert.equal(appended[5], reply, "usage stays measured when only later messages change");
+});
+
+test("measured usage follows a tool call that an earlier handler shortened", async () => {
+	const request = at(user("REQUEST"), 1);
+	const longCall = toolAssistant("call-1");
+	const call = at({
+		...longCall, content: [{ ...longCall.content[0], arguments: { path: "x".repeat(4_000) } }],
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 }, stopReason: "toolUse",
+	}, 2);
+	const output = at(result("call-1", "RESULT"), 3);
+	const reply = at(assistant("REPLY", usageOf(3_050)), 4);
+	const next = at(user("NEXT_REQUEST"), 5);
+	const shortened = { ...call, content: [{ ...call.content[0], arguments: { path: "x" } }] };
+
+	const { sent } = await afterMeasuredReply([SYSTEM, request, call, output], reply, [SYSTEM, request, shortened, output, reply, next]);
+	const shrunk = estimateTokens(call as any) - estimateTokens(shortened as any);
+	assert.ok(shrunk > 900);
+	assert.equal(piEstimate(sent), 3_050 - shrunk + estimateTokens(next as any));
+});
+
+test("removing images that Pi may never have sent earns the reply no room", async () => {
+	const image = { type: "image" as const, data: "i".repeat(8_000), mimeType: "image/png" };
+	const request = at({ role: "user" as const, content: [{ type: "text" as const, text: "LOOK" }, ...Array(8).fill(image)], timestamp: 1 }, 1);
+	const reply = at(assistant("REPLY", usageOf(20_050)), 2);
+	const next = at(user("NEXT_REQUEST"), 3);
+	// With `images.blockImages`, Pi sends this same placeholder in place of the images.
+	const blocked = { ...request, content: [{ type: "text" as const, text: "LOOK" }, { type: "text" as const, text: "Image reading is disabled." }] };
+
+	const { sent } = await afterMeasuredReply([SYSTEM, request], reply, [SYSTEM, blocked, reply, next]);
+	assert.equal(sent[2], reply);
+});
+
+test("paging never raises the usage of any reply, whichever one Pi reads", async () => {
+	// A stub newer than the last reply makes Pi read the earlier reply instead.
+	const prompt = at(user(`PROMPT ${"p".repeat(8_000)}`), 1);
+	const early = at(assistant("EARLY_REPLY", staleUsage()), 2);
+	const savedPrompt = at(user(`SAVED ${"q".repeat(8_000)}`), 10);
+	const stub = { ...savedPrompt, content: "SAVED [stubbed]" };
+	const late = at(assistant("LATE_REPLY", usageOf(50_000)), 3);
+	const next = at(user("NEXT_REQUEST"), 4);
+	const outgoing = [SYSTEM, prompt, early, stub, late, next];
+	const { sent } = await afterMeasuredReply([SYSTEM, prompt, early, savedPrompt], late, outgoing);
+
+	assert.ok(piEstimate(sent) <= piEstimate(outgoing), "paging never raises Pi's estimate");
+	assert.equal(sent[2], early, "a reply without a recorded size keeps its measured usage");
+	assert.ok(sent[4].usage.totalTokens < 50_000, "the recorded reply is lowered");
+});
+
+test("a skipped reply without usage does not abort the request", async () => {
+	const prompt = at(user("PROMPT"), 100);
+	const imported = { ...at(assistant("IMPORTED"), 50), usage: null };
+	const savedPrompt = at(user(`SAVED ${"q".repeat(8_000)}`), 150);
+	const stub = { ...savedPrompt, content: "STUB" };
+	const reply = at(assistant("REPLY", usageOf(2_500)), 200);
+	const next = at(user("NEXT_REQUEST"), 300);
+	const { sent } = await afterMeasuredReply(
+		[SYSTEM, prompt, imported, savedPrompt], reply, [SYSTEM, prompt, imported, stub, reply, next],
+	);
+	assert.ok(piEstimate(sent) < 2_500);
 });
 
 test("uses measured anchors across repeated paged requests with a protected tool continuation", async () => {
