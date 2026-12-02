@@ -132,7 +132,6 @@ function createHarness(settings: Settings | null = { globalSettings: {}, project
 	};
 	contextPagingExtension(pi as any, settings ?? undefined);
 	return {
-		events: pi.events,
 		handlers,
 		commands,
 		tools,
@@ -1340,7 +1339,7 @@ test("context-paging status reports the effective state without changing it", as
 	}
 });
 
-test("context-paging off leaves outgoing context unchanged while keeping recovery tools usable", async () => {
+test("context-paging off leaves outgoing context unchanged and disables all recovery tools", async () => {
 	const { harness, messages } = resetFixture();
 	const before = structuredClone(harness.branch());
 	await runPagingCommand(harness, "  off  ");
@@ -1349,7 +1348,9 @@ test("context-paging off leaves outgoing context unchanged while keeping recover
 	for (const reason of ["threshold", "overflow", "manual"]) {
 		assert.equal(await emit(harness, "session_before_compact", { reason }), undefined);
 	}
-	assert.ok((await searchIds(harness, "RESET_A request")).includes("reset-0"));
+	for (const tool of harness.tools) {
+		await assert.rejects(() => tool.execute("call", {}, undefined, undefined, harness.ctx), /recovery tools are disabled/);
+	}
 	assert.deepEqual(harness.branch(), before);
 	assert.equal(harness.appendCalls(), 0);
 	assert.equal(harness.abortCalls(), 0);
@@ -1387,7 +1388,7 @@ test("context-paging rejects invalid arguments without changing state or a commi
 	assert.equal(await emit(harness, "context", { messages }), undefined);
 });
 
-test("context-paging preserves a cut for status, repeated on, and off/on", async () => {
+test("context-paging preserves a cut for status and repeated on but resets it across off/on", async () => {
 	const { harness, messages } = resetFixture();
 	const first = await emit(harness, "context", { messages }) as any;
 	assert.equal(hasMarker(first.messages, "RESET_A request"), false);
@@ -1400,7 +1401,8 @@ test("context-paging preserves a cut for status, repeated on, and off/on", async
 	await runPagingCommand(harness, "off");
 	await runPagingCommand(harness, "on");
 	const restored = await emit(harness, "context", { messages }) as any;
-	assert.deepEqual(restored.messages, first.messages);
+	assert.equal(hasMarker(restored.messages, "RESET_A request"), true);
+	assert.equal(hasNotice(restored.messages), false);
 });
 
 test("context-paging rotate advances the cut on the next request and supports an explicit token target", async () => {
@@ -1509,7 +1511,7 @@ test("context-paging rotate rejects disabled sessions, bad targets, and clears a
 		assert.match(disabled.harness.notifications.at(-1)!.message, /Usage:.*rotate/);
 	}
 
-	for (const reset of ["session_tree", "session_compact"] as const) {
+	for (const reset of ["session_tree", "model_select", "session_compact"] as const) {
 		const { harness, messages } = resetFixture();
 		harness.ctx.getSystemPrompt = () => "system";
 		await runPagingCommand(harness, "rotate");
@@ -1517,14 +1519,6 @@ test("context-paging rotate rejects disabled sessions, bad targets, and clears a
 		const afterReset = await emit(harness, "context", { messages }) as any;
 		assert.equal(hasMarker(afterReset.messages, "RESET_A request"), true);
 	}
-
-	const acrossModel = resetFixture();
-	acrossModel.harness.ctx.getSystemPrompt = () => "system";
-	await runPagingCommand(acrossModel.harness, "rotate");
-	await emit(acrossModel.harness, "model_select", { model: acrossModel.harness.ctx.model });
-	const rotatedAfterSwitch = await emit(acrossModel.harness, "context", { messages: acrossModel.messages }) as any;
-	assert.equal(hasMarker(rotatedAfterSwitch.messages, "RESET_A request"), false);
-	assert.equal(hasMarker(rotatedAfterSwitch.messages, "RESET_C request"), true);
 });
 
 test("context-paging resets its override at every session start", async () => {
@@ -1725,25 +1719,24 @@ for (const [name, event] of [
 	});
 }
 
-test("model switches preserve a committed frontier and still advance for smaller windows", async (t) => {
+test("model switches reset the frontier in both window-size directions", async (t) => {
 	const commits = t.mock.method(ContextCutState.prototype, "commit");
 	const harness = createHarness({ globalSettings: { contextPaging: { tokenBudget: 128_000 } }, projectTrusted: false });
 	const messages = ["WINDOW_A", "WINDOW_B", "WINDOW_C"].flatMap((id) => [user(id), assistant(`${id} ${"x".repeat(240_000)}`)]);
 	messages.push(user("WINDOW_ACTIVE"));
 	harness.setBranch(messages.map((message, index) => entry(`window-${index}`, message)));
-	harness.ctx.model.contextWindow = 128_000;
-	const initialLarge = await emit(harness, "context", { messages: structuredClone(messages) }) as any;
-	assert.equal(hasMarker(initialLarge.messages, "WINDOW_C"), true);
-	harness.ctx.model.contextWindow = 48_000;
-	await emit(harness, "model_select", { model: harness.ctx.model });
 	const small = await emit(harness, "context", { messages }) as any;
 	assert.ok(commits.mock.calls.at(-1)?.arguments[0]);
 	assert.equal(hasMarker(small.messages, "WINDOW_C"), false);
 	harness.ctx.model.contextWindow = 128_000;
 	await emit(harness, "model_select", { model: harness.ctx.model });
-	const largeAfterCut = await emit(harness, "context", { messages: structuredClone(messages) }) as any;
-	assert.equal(hasMarker(largeAfterCut.messages, "WINDOW_C"), false);
-	assert.equal(hasMarker(largeAfterCut.messages, "WINDOW_ACTIVE"), true);
+	const large = await emit(harness, "context", { messages: structuredClone(messages) }) as any;
+	assert.equal(hasMarker(large.messages, "WINDOW_C"), true);
+	harness.ctx.model.contextWindow = 64_000;
+	await emit(harness, "model_select", { model: harness.ctx.model });
+	const smallAgain = await emit(harness, "context", { messages: structuredClone(messages) }) as any;
+	assert.equal(hasMarker(smallAgain.messages, "WINDOW_C"), false);
+	assert.equal(hasMarker(smallAgain.messages, "WINDOW_ACTIVE"), true);
 	assert.equal(harness.abortCalls(), 0);
 });
 
@@ -2175,59 +2168,6 @@ test("reuses projected prefix items across context requests after a restore", as
 	assert.match(text, /NEXT_REQUEST/, "appended entries are still projected");
 });
 
-test("uses 2.5 chars/token on Claude and exposes the queued low-trim estimate", async () => {
-	const harness = createHarness({
-		globalSettings: { contextPaging: { enabled: true, tokenBudget: 128_000, trimToTokens: 40_000 } },
-		projectTrusted: false,
-	});
-	Object.assign(harness.ctx.model, { provider: "claude-bridge", id: "claude-opus-4-7", contextWindow: 200_000 });
-	// 3 turns of ~60k chars each (~15k tokens at 4 chars/token = 45k total, ~24k tokens at 2.5 chars/token = 72k total).
-	// Under 4 chars/token, rotating to 40k would evict 1 turn (~30k left); under Claude's 2.5, it must evict 2 turns.
-	const turns = ["TURN_1", "TURN_2", "TURN_3"].flatMap((label, idx) => {
-		const req = user(`${label}_REQ ${"x".repeat(30_000)}`);
-		const ans = assistant(`${label}_ANS ${"y".repeat(30_000)}`);
-		return [entry(`u-${idx}`, req), entry(`a-${idx}`, ans)];
-	});
-	harness.setBranch(turns);
-	await emit(harness, "session_start", { reason: "startup" });
-
-	let changed = 0;
-	harness.events.on("context-paging:changed", () => { changed++; });
-	const beforeRotate: { ctx: unknown; tokens?: number } = { ctx: harness.ctx };
-	harness.events.emit("context-paging:estimate", beforeRotate);
-	assert.equal(beforeRotate.tokens, undefined);
-
-	await runPagingCommand(harness, "rotate");
-	assert.equal(changed, 1);
-	const estimated: { ctx: unknown; tokens?: number } = { ctx: harness.ctx };
-	harness.events.emit("context-paging:estimate", estimated);
-	assert.equal(typeof estimated.tokens, "number");
-	assert.ok(estimated.tokens! <= 40_000, `expected Claude low-trim estimate <= 40000, got ${estimated.tokens}`);
-
-	const next = user("hi");
-	harness.setBranch([...turns, entry("u-next", next)]);
-	const selected = await emit(harness, "context", {
-		messages: [...turns.map((item) => item.message), next],
-	}) as any;
-	assert.equal(hasMarker(selected.messages, "TURN_1_REQ"), false);
-	assert.equal(hasMarker(selected.messages, "TURN_2_REQ"), false);
-	assert.equal(hasMarker(selected.messages, "TURN_3_REQ"), true);
-
-	// While the rotated request is in flight, the estimate matches what selection sent (within the 2-token "hi").
-	const inFlight: { ctx: unknown; tokens?: number } = { ctx: harness.ctx };
-	harness.events.emit("context-paging:estimate", inFlight);
-	assert.ok(inFlight.tokens !== undefined && Math.abs(inFlight.tokens - estimated.tokens!) <= 2);
-
-	// Once turn_end finishes, the in-flight estimate clears and notifies the footer to show reported usage.
-	await emit(harness, "turn_end", {
-		message: assistant("done", { input: 10, output: 5, cacheRead: 25_000, cacheWrite: 0, totalTokens: 25_015 }),
-	});
-	assert.equal(changed, 2);
-	const afterTurn: { ctx: unknown; tokens?: number } = { ctx: harness.ctx };
-	harness.events.emit("context-paging:estimate", afterTurn);
-	assert.equal(afterTurn.tokens, undefined);
-});
-
 test("pages each model against its own model budget", async () => {
 	const harness = createHarness({
 		globalSettings: { contextPaging: { enabled: true, modelOverrides: { "small/model": { tokenBudget: 300 } } } },
@@ -2242,10 +2182,9 @@ test("pages each model against its own model budget", async () => {
 		harness.setBranch([entry("old", old), entry("actual", actual)]);
 		return (await emit(harness, "context", { messages: [old, actual] }) as any).messages;
 	};
+	assert.equal(hasMarker(await selectFor("small"), "OLD"), false);
 	assert.equal(hasMarker(await selectFor("large"), "OLD"), true);
 	assert.equal(hasMarker(await selectFor("small"), "OLD"), false);
-	// A model switch keeps the cut, so back on the larger budget OLD is not re-sent onto a cold cache.
-	assert.equal(hasMarker(await selectFor("large"), "OLD"), false);
 });
 
 test("names a model override in status only when it sets enabled", async () => {

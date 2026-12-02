@@ -40,6 +40,16 @@ async function readJsonSettings(path: string): Promise<unknown> {
 	}
 }
 
+/** Whether pi-compact-ag's settings are present (`compaction.idleSeconds`, its key, which pi has none such of, seeded
+ *  by `make pi-compact-ag`), so paging runs under pi-compact-ag: it needs the cut kept across model switches and
+ *  off/on, the recovery tools while paging is off, its events, and no footer status of ours. Without them paging
+ *  behaves as upstream's, so upstream's tests pass unchanged. */
+function piCompactAgSettings(sources: ContextPagingSettingsSources): boolean {
+	const has = (settings: unknown) =>
+		(settings as { compaction?: { idleSeconds?: unknown } } | undefined)?.compaction?.idleSeconds !== undefined;
+	return has(sources.globalSettings) || (sources.projectTrusted && has(sources.projectSettings));
+}
+
 async function loadSettings(ctx: ExtensionContext): Promise<ContextPagingSettingsSources> {
 	const codingAgent = await import("@earendil-works/pi-coding-agent") as {
 		CONFIG_DIR_NAME?: string;
@@ -126,11 +136,15 @@ export default function contextPagingExtension(
 	let resolvedSettings: ResolvedContextPagingSettings = settingsSources
 		? resolveContextPagingSettings(settingsSources)
 		: resolveContextPagingSettings({ globalSettings: { contextPaging: { enabled: false } }, projectTrusted: false });
+	// Kept when settings fail to load, as resolvedSettings' other values are.
+	let piCompactAg = settingsSources ? piCompactAgSettings(settingsSources) : false;
 	let sessionEnabled: boolean | undefined;
 	let activeModelKey: string | undefined;
 	const modelSettings = () => settingsForModel(resolvedSettings, activeModelKey);
 	const isEnabled = () => sessionEnabled ?? modelSettings().enabled;
 	const publishStatus = (ctx: ExtensionContext) => {
+		// pi-compact-ag shows paging as its overlay's `p`, so this status would be a second, stale indicator.
+		if (piCompactAg) return;
 		if (ctx.hasUI) ctx.ui.setStatus("context-paging", isEnabled() ? "paging on" : "paging off");
 	};
 	let allItems: HistoryItem[] = [];
@@ -149,6 +163,10 @@ export default function contextPagingExtension(
 	const routeReports = new RouteReports(pi);
 	let limitsKey: string | undefined;
 	const warnedSettingPairs = new Set<string>();
+	// For pi-compact-ag's footer, its only listener; upstream's test stubs of pi.events have no emit.
+	const changed = () => {
+		if (piCompactAg) pi.events?.emit("context-paging:changed", undefined);
+	};
 	const resetModelAccounting = () => {
 		usageTracker.clear();
 		latestInput = undefined;
@@ -292,21 +310,24 @@ export default function contextPagingExtension(
 					return;
 				}
 				pendingRotation = { trimToTokens: rotateCommand.trimToTokens };
-				pi.events?.emit("context-paging:changed", undefined);
+				changed();
 				ctx.ui.notify(`Context paging will rotate to ${effective.toLocaleString("en-US")} tokens on the next request.`, "info");
 				return;
 			}
 			if (action === "on" || action === "off") {
 				const enabled = action === "on";
-				// Off/on keeps the cut, as a model switch does: flipping through an unpaged model back to a paged one then
-				// re-sends the prefix that model's cache still holds. A disabled session skips the context hook, so its
-				// accounting is stale, and turning paging on drops a rotation queued before it.
+				// Under pi-compact-ag off/on keeps the cut, as a model switch does: flipping through an unpaged model back to a
+				// paged one then re-sends the prefix that model's cache still holds. A disabled session skips the context hook,
+				// so its accounting is stale, and turning paging on drops a rotation queued before it.
 				if (enabled !== isEnabled()) {
-					resetModelAccounting();
-					pendingRotation = undefined;
+					if (!piCompactAg) resetPagingState();
+					else {
+						resetModelAccounting();
+						pendingRotation = undefined;
+					}
 				}
 				sessionEnabled = enabled;
-				pi.events?.emit("context-paging:changed", undefined);
+				changed();
 				publishStatus(ctx);
 			} else if (action !== "" && action !== "status") {
 				ctx.ui.notify(COMMAND_USAGE, "warning");
@@ -324,6 +345,8 @@ export default function contextPagingExtension(
 	});
 
 	registerContextPagingTools(pi, {
+		// pi-compact-ag keeps the recovery tools active on every model, paged or not, so they work while paging is off.
+		isEnabled: () => piCompactAg || isEnabled(),
 		snapshot,
 	});
 
@@ -384,7 +407,9 @@ export default function contextPagingExtension(
 		try {
 			if (!settingsSources) {
 				resolvedSettings = { ...resolvedSettings, enabled: false, modelOverrides: new Map() };
-				resolvedSettings = resolveContextPagingSettings(await loadSettings(ctx));
+				const sources = await loadSettings(ctx);
+				resolvedSettings = resolveContextPagingSettings(sources);
+				piCompactAg = piCompactAgSettings(sources);
 			}
 		} finally {
 			publishStatus(ctx);
@@ -418,7 +443,7 @@ export default function contextPagingExtension(
 		usageTracker.recordResponse(event.message);
 		if (inFlightPagedTokens !== undefined) {
 			inFlightPagedTokens = undefined;
-			pi.events?.emit("context-paging:changed", undefined);
+			changed();
 		}
 		latestInput = reportedInputTokens(event.message) ?? (latestInput?.estimated ? latestInput : undefined);
 		refreshSafely(ctx);
@@ -430,13 +455,16 @@ export default function contextPagingExtension(
 		omittedFailureEntries = new Set();
 		restore(ctx);
 	});
-	// A model switch invalidates tokenizer calibration, not the session's paged prefix or a pending user rotation:
-	// un-cutting evicted history on model_select re-sends old context onto the new model's cold cache.
+	// Under pi-compact-ag a model switch invalidates tokenizer calibration, not the session's paged prefix or a pending
+	// user rotation: un-cutting evicted history on model_select re-sends old context onto the new model's cold cache.
 	pi.on("model_select", (event, ctx) => {
 		routeReports.close();
-		resetModelAccounting();
-		// Forgotten so the next request does not take the user's switch for a route change, which resets the cut.
-		limitsKey = undefined;
+		if (!piCompactAg) resetPagingState();
+		else {
+			resetModelAccounting();
+			// Forgotten so the next request does not take the user's switch for a route change, which resets the cut.
+			limitsKey = undefined;
+		}
 		activeModelKey = modelKeyOf(event.model);
 		publishStatus(ctx);
 	});

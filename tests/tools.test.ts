@@ -34,7 +34,7 @@ function turn(id: string, sequence: number, text: string): HistoryItem {
 	};
 }
 
-function registered(items: readonly HistoryItem[]) {
+function registered(items: readonly HistoryItem[], enabled = true) {
 	const tools: RegisteredTool[] = [];
 	let snapshots = 0;
 	const pi: Pick<ExtensionAPI, "registerTool"> = {
@@ -43,6 +43,7 @@ function registered(items: readonly HistoryItem[]) {
 	registerContextPagingTools(
 		pi as ExtensionAPI,
 		{
+			isEnabled: () => enabled,
 			snapshot: () => {
 				snapshots++;
 				return { allItems: items, navigator: new HistoryNavigator(items) };
@@ -225,6 +226,20 @@ test("reads exact output pages repeatedly through next handles", async () => {
 	assert.equal(second.offset, 2_000);
 	assert.equal(second.nextOffset, null);
 	assert.equal(second.next, undefined);
+});
+
+test("rejects disabled recovery tools before taking a snapshot", async () => {
+	const registration = registered([user("u1", 0, "alpha")], false);
+	const inputs: Record<string, unknown> = {
+		search_history: { query: "alpha" },
+		browse_history: { direction: "forward" },
+		load_history: { historyIds: ["u1"] },
+		read_context_output: { historyId: "u1", source: "assistant", contentIndex: 0 },
+	};
+	for (const registeredTool of registration.tools) {
+		await assert.rejects(() => execute(registeredTool, inputs[registeredTool.name]), /disabled/i);
+	}
+	assert.equal(registration.snapshotCount(), 0);
 });
 
 test("describes recovery tools and repeated output reads", () => {
