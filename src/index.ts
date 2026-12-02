@@ -18,9 +18,12 @@ import { isRecoverableHistoryItem } from "./recovery-content.ts";
 import { HistoryNavigator } from "./navigator.ts";
 import { registerContextPagingTools, type HistorySnapshot } from "./tools.ts";
 import { contextPagingStats, reportedInputTokens, type InputTokenCount } from "./stats.ts";
+import { modelKey, requestLimits, RouteReports, type RequestLimits } from "./routed-model.ts";
+import { alignUsageWithRequest, measuredReply, NO_RECORDS, REQUEST_SIZE_ENTRY, RequestSizes } from "./request-usage.ts";
 
 import {
 	resolveContextPagingSettings,
+	settingsForModel,
 	type ContextPagingSettingsSources,
 	type ResolvedContextPagingSettings,
 } from "./settings.ts";
@@ -111,6 +114,10 @@ function branchEdits(branch: readonly SessionEntry[]): BranchEdits {
 	return edits;
 }
 
+function modelKeyOf(model: { provider: string; id: string } | undefined): string | undefined {
+	return model ? `${model.provider}/${model.id}` : undefined;
+}
+
 /** Registers context paging lifecycle hooks and the four recovery tools. */
 export default function contextPagingExtension(
 	pi: ExtensionAPI,
@@ -120,7 +127,9 @@ export default function contextPagingExtension(
 		? resolveContextPagingSettings(settingsSources)
 		: resolveContextPagingSettings({ globalSettings: { contextPaging: { enabled: false } }, projectTrusted: false });
 	let sessionEnabled: boolean | undefined;
-	const isEnabled = () => sessionEnabled ?? resolvedSettings.enabled;
+	let activeModelKey: string | undefined;
+	const modelSettings = () => settingsForModel(resolvedSettings, activeModelKey);
+	const isEnabled = () => sessionEnabled ?? modelSettings().enabled;
 	const publishStatus = (ctx: ExtensionContext) => {
 		if (ctx.hasUI) ctx.ui.setStatus("context-paging", isEnabled() ? "paging on" : "paging off");
 	};
@@ -133,6 +142,12 @@ export default function contextPagingExtension(
 	let latestInput: InputTokenCount | undefined;
 	let inFlightPagedTokens: number | undefined;
 	let pendingRotation: { trimToTokens?: number } | undefined;
+	// Size of each request sent, keyed by the reply it produced. Saved in the session and reloaded on
+	// session start and tree navigation, so a restart keeps exact sizes.
+	const requestSizes = new RequestSizes();
+	let pendingSentTokens: number | undefined;
+	const routeReports = new RouteReports(pi);
+	let limitsKey: string | undefined;
 	const warnedSettingPairs = new Set<string>();
 	const resetModelAccounting = () => {
 		usageTracker.clear();
@@ -146,23 +161,38 @@ export default function contextPagingExtension(
 		messageCosts.clear();
 		projectionWatermark = undefined;
 		pendingRotation = undefined;
+		// Recorded sizes, and the size waiting for a streaming reply, stay: they describe what was sent,
+		// whichever model is active. Pi allows a model switch while a reply streams.
 	};
 	const warnAboutTrimTarget = (ctx: ExtensionContext) => {
-		const { tokenBudget, trimToTokens, trimToTokensExplicit } = resolvedSettings;
+		const { tokenBudget, trimToTokens, trimToTokensExplicit } = modelSettings();
 		if (!isEnabled() || !trimToTokensExplicit || trimToTokens < tokenBudget) return;
 		const pair = `${tokenBudget}:${trimToTokens}`;
 		if (warnedSettingPairs.has(pair)) return;
 		warnedSettingPairs.add(pair);
 		ctx.ui.notify(`Context paging tokenBudget=${tokenBudget}, trimToTokens=${trimToTokens} leaves no headroom. A smaller trimToTokens restores room between cuts.`, "warning");
 	};
+	// Pi creates a new extension instance for each session, so each session warns once.
+	const warnAboutSettingProblems = (ctx: ExtensionContext) => {
+		const problems = [...resolvedSettings.settingProblems];
+		for (const modelKey of resolvedSettings.modelOverrides.keys()) {
+			const slash = modelKey.indexOf("/");
+			const known = slash > 0 && ctx.modelRegistry.find(modelKey.slice(0, slash), modelKey.slice(slash + 1)) !== undefined;
+			if (!known) {
+				problems.push(`contextPaging.modelOverrides[${JSON.stringify(modelKey)}] matches no model Pi knows at session start.`);
+			}
+		}
+		const message = problems.map((problem) => `- ${problem}`).join("\n");
+		if (message === "") return;
+		ctx.ui.notify(`Context paging found problems in these settings:\n${message}`, "warning");
+	};
 	let visibleHistoryIds: string[] = [];
 	let invalidatingBranchEntries = new Set<string>();
 	let omittedFailureEntries = new Set<string>();
 	let canonicalSessionMessages: AgentMessage[] | undefined;
 	let restoredInterruptedEntryIds = new Set<string>();
-	const refresh = (ctx: ExtensionContext, restoring = false): HistoryItem[] => {
+	const refresh = (ctx: ExtensionContext, restoring = false, branch: readonly SessionEntry[] = ctx.sessionManager.getBranch()): HistoryItem[] => {
 		if (restoring) restoredInterruptedEntryIds = new Set();
-		const branch = ctx.sessionManager.getBranch();
 		const edits = branchEdits(branch);
 		if (edits.invalidating.some((id) => !invalidatingBranchEntries.has(id))) resetPagingState();
 		// The omitted response was never sent, so the cut stands. Pi's usage status estimates
@@ -199,14 +229,27 @@ export default function contextPagingExtension(
 		}
 		return { allItems, navigator };
 	};
-	const refreshSafely = (ctx: ExtensionContext, restoring = false) => {
+	const refreshSafely = (ctx: ExtensionContext, restoring = false, branch?: readonly SessionEntry[]) => {
 		try {
-			refresh(ctx, restoring);
+			refresh(ctx, restoring, branch);
 		} catch (error) {
 			usageTracker.clear();
 			canonicalSessionMessages = undefined;
 			ctx.ui.notify(`Context paging navigation is unavailable: ${errorMessage(error)}`, "error");
 		}
+	};
+
+	/** Reloads request sizes and history from one read of the active branch. */
+	const restore = (ctx: ExtensionContext) => {
+		let branch: SessionEntry[] | undefined;
+		try {
+			branch = ctx.sessionManager.getBranch();
+			requestSizes.load(branch);
+		} catch {
+			// Without records, replies keep their measured usage, which is safe.
+			requestSizes.load([]);
+		}
+		refreshSafely(ctx, true, branch);
 	};
 
 	pi.registerCommand("context-paging", {
@@ -215,7 +258,7 @@ export default function contextPagingExtension(
 			const action = args.trim();
 			if (action === "stats") {
 				try {
-					ctx.ui.notify(await contextPagingStats(ctx, isEnabled(), resolvedSettings.tokenBudget, latestInput), "info");
+					ctx.ui.notify(await contextPagingStats(ctx, isEnabled(), modelSettings().tokenBudget, latestInput), "info");
 				} catch (error) {
 					ctx.ui.notify(`Context paging stats are unavailable: ${errorMessage(error)}`, "warning");
 				}
@@ -231,8 +274,8 @@ export default function contextPagingExtension(
 					ctx.ui.notify("Context paging is disabled for this session.", "warning");
 					return;
 				}
-				const { tokenBudget } = resolvedSettings;
-				const requested = rotateCommand.trimToTokens ?? resolvedSettings.trimToTokens;
+				const { tokenBudget, trimToTokens } = modelSettings();
+				const requested = rotateCommand.trimToTokens ?? trimToTokens;
 				// selectContext caps the target at the budget, so a target at or above it would rotate nothing.
 				if (tokenBudget <= requested) {
 					ctx.ui.notify(`Rotation target must be below the ${tokenBudget.toLocaleString("en-US")}-token budget.`, "warning");
@@ -242,7 +285,7 @@ export default function contextPagingExtension(
 				try {
 					// A model window below tokenBudget scales the target down, so we show the target selection will use.
 					effective = contextTokenLimits({
-						tokenBudget, trimToTokens: requested, modelContextWindow: ctx.model?.contextWindow,
+						tokenBudget, trimToTokens: requested, modelContextWindow: requestLimits(ctx, undefined).contextWindow,
 					}).trimToTokens;
 				} catch (error) {
 					ctx.ui.notify(`Context paging cannot rotate: ${errorMessage(error)}`, "warning");
@@ -269,7 +312,14 @@ export default function contextPagingExtension(
 				ctx.ui.notify(COMMAND_USAGE, "warning");
 				return;
 			}
-			ctx.ui.notify(`Context paging is ${isEnabled() ? "enabled" : "disabled"} for this session.`, "info");
+			const modelOverride = sessionEnabled === undefined && modelSettings().enabledByModelOverride;
+			const state = isEnabled() ? "enabled" : "disabled";
+			ctx.ui.notify(
+				modelOverride
+					? `Context paging is ${state} for ${activeModelKey} by its model override.`
+					: `Context paging is ${state} for this session.`,
+				"info",
+			);
 		},
 	});
 
@@ -302,14 +352,16 @@ export default function contextPagingExtension(
 			const contextTokens = usageTracker.prepare(
 				messages, residentTokens, query.ctx.getContextUsage()?.tokens, messages, charsPerToken,
 			);
+			const { tokenBudget, trimToTokens } = modelSettings();
 			const selection = selectContext({
 				messages,
 				systemPrompt,
 				activeTools,
 				charsPerToken,
-				modelContextWindow: query.ctx.model?.contextWindow,
-				tokenBudget: resolvedSettings.tokenBudget,
-				trimToTokens: pendingRotation.trimToTokens ?? resolvedSettings.trimToTokens,
+				// No route report outside a request, so a virtual model pages against its own window, as rotate shows.
+				modelContextWindow: requestLimits(query.ctx, undefined).contextWindow,
+				tokenBudget,
+				trimToTokens: pendingRotation.trimToTokens ?? trimToTokens,
 				rotate: true,
 				cutState: cutState.peek(rawHistoryItems),
 				contextTokens,
@@ -324,21 +376,43 @@ export default function contextPagingExtension(
 
 	pi.on("session_start", async (_event, ctx) => {
 		sessionEnabled = undefined;
+		routeReports.close();
+		activeModelKey = modelKeyOf(ctx.model);
 		resetPagingState();
 		invalidatingBranchEntries = new Set();
 		omittedFailureEntries = new Set();
 		try {
 			if (!settingsSources) {
-				resolvedSettings = { ...resolvedSettings, enabled: false };
+				resolvedSettings = { ...resolvedSettings, enabled: false, modelOverrides: new Map() };
 				resolvedSettings = resolveContextPagingSettings(await loadSettings(ctx));
 			}
 		} finally {
 			publishStatus(ctx);
 		}
-		refreshSafely(ctx, true);
+		warnAboutSettingProblems(ctx);
+		restore(ctx);
 	});
 	pi.on("session_shutdown", (_event, ctx) => {
+		routeReports.close();
 		if (ctx.hasUI) ctx.ui.setStatus("context-paging", undefined);
+	});
+	pi.on("turn_start", (_event, ctx) => {
+		routeReports.open(modelKey(ctx.model));
+	});
+	// A request that ends before the context hook, such as a failed route, ends here.
+	pi.on("message_end", (event) => {
+		if (event.message.role !== "assistant") return;
+		routeReports.close();
+		const tokens = pendingSentTokens;
+		pendingSentTokens = undefined;
+		// Record only replies whose usage Pi may read.
+		if (tokens === undefined || !measuredReply(event.message)) return;
+		const size = { replyTimestamp: event.message.timestamp, tokens };
+		requestSizes.record(size);
+		pi.appendEntry(REQUEST_SIZE_ENTRY, size);
+	});
+	pi.on("agent_end", () => {
+		routeReports.close();
 	});
 	pi.on("turn_end", (event, ctx) => {
 		usageTracker.recordResponse(event.message);
@@ -350,15 +424,21 @@ export default function contextPagingExtension(
 		refreshSafely(ctx);
 	});
 	pi.on("session_tree", (_event, ctx) => {
+		routeReports.close();
 		resetPagingState();
 		invalidatingBranchEntries = new Set();
 		omittedFailureEntries = new Set();
-		refreshSafely(ctx, true);
+		restore(ctx);
 	});
 	// A model switch invalidates tokenizer calibration, not the session's paged prefix or a pending user rotation:
 	// un-cutting evicted history on model_select re-sends old context onto the new model's cold cache.
-	pi.on("model_select", () => {
+	pi.on("model_select", (event, ctx) => {
+		routeReports.close();
 		resetModelAccounting();
+		// Forgotten so the next request does not take the user's switch for a route change, which resets the cut.
+		limitsKey = undefined;
+		activeModelKey = modelKeyOf(event.model);
+		publishStatus(ctx);
 	});
 	pi.on("session_compact", (event) => {
 		const id = event.compactionEntry?.id;
@@ -367,8 +447,28 @@ export default function contextPagingExtension(
 		if (id) invalidatingBranchEntries.add(id);
 	});
 	pi.on("context", (event, ctx) => {
+		// Take the report even when disabled, so it cannot apply to a later request.
+		const routeReport = routeReports.take(modelKey(ctx.model));
+		pendingSentTokens = undefined;
 		if (!isEnabled()) return;
 		warnAboutTrimTarget(ctx);
+
+		let limits: RequestLimits;
+		try {
+			limits = requestLimits(ctx, routeReport);
+		} catch (error) {
+			ctx.abort();
+			ctx.ui.notify(`Context paging aborted this provider call: ${errorMessage(error)}`, "error");
+			return { messages: event.messages };
+		}
+		// A virtual model can route each request to a different model, which is a model switch.
+		// The user did not switch, so a rotation they queued still applies.
+		if (limitsKey !== undefined && limitsKey !== limits.key) {
+			const queued = pendingRotation;
+			resetPagingState();
+			pendingRotation = queued;
+		}
+		limitsKey = limits.key;
 
 		let rawHistoryItems: readonly HistoryItem[] | undefined;
 		try {
@@ -383,7 +483,8 @@ export default function contextPagingExtension(
 		// The rotation stays queued until selection succeeds, so an aborted provider call does not lose it.
 		const rotation = pendingRotation;
 		try {
-			const charsPerToken = modelCharsPerToken(ctx.model);
+			// The routed model's tokenizer, as limits.key names the model whose window applies.
+			const charsPerToken = modelCharsPerToken(limits.key);
 			const systemPrompt = ctx.getSystemPrompt();
 			const activeTools = activeResidentTools(pi);
 			const residentTokens = residentTokenEstimate({ systemPrompt, activeTools, charsPerToken });
@@ -394,10 +495,11 @@ export default function contextPagingExtension(
 			const contextTokens = usageTracker.prepare(
 				event.messages, residentTokens, ctx.getContextUsage()?.tokens, persistent, charsPerToken,
 			);
+			const { tokenBudget, trimToTokens } = modelSettings();
 			const selectionLimits = {
-				modelContextWindow: ctx.model?.contextWindow,
-				tokenBudget: resolvedSettings.tokenBudget,
-				trimToTokens: rotation?.trimToTokens ?? resolvedSettings.trimToTokens,
+				modelContextWindow: limits.contextWindow,
+				tokenBudget,
+				trimToTokens: rotation?.trimToTokens ?? trimToTokens,
 			};
 			const selection = selectContext({
 				messages: event.messages,
@@ -429,6 +531,24 @@ export default function contextPagingExtension(
 			ctx.abort();
 			ctx.ui.notify(`Context paging aborted this provider call: ${errorMessage(error)}`, "error");
 			return { messages: event.messages };
+		}
+	});
+	// Pi caps the reply from kept assistant usage, which can still count messages that paging or an
+	// earlier handler removed. This runs after every `context` handler and sees the system messages,
+	// and Pi sends its output as returned, so lowering usage cannot move system messages.
+	// Sizes are recorded even with paging off, so a later trim can lower usage measured meanwhile.
+	pi.on("context_with_system", (event, ctx) => {
+		// With paging on, the `context` handler either selected this request or aborted it.
+		const enabled = isEnabled();
+		try {
+			const aligned = alignUsageWithRequest(event.messages, enabled ? requestSizes : NO_RECORDS);
+			pendingSentTokens = aligned.sentTokens;
+			return aligned.messages === event.messages ? undefined : { messages: aligned.messages };
+		} catch (error) {
+			// The request is still valid with measured usage; only the reply room stays as Pi sets it.
+			pendingSentTokens = undefined;
+			if (enabled) ctx.ui.notify(`Context paging could not adjust the reply limit: ${errorMessage(error)}`, "warning");
+			return undefined;
 		}
 	});
 	pi.on("session_before_compact", async (event) => {

@@ -97,3 +97,41 @@ test("a recovered tool result is not treated as its persistent original", () => 
 		content: [{ type: "text", text: "Read the exact stored result with read_context_output(...)." }] };
 	assert.deepEqual(tracker.outgoingOnly([structuredClone(persistent[0]!), recovered], persistent), [false, true]);
 });
+
+test("a rewritten assistant counts as saved only through a unique saved match", () => {
+	const tracker = new ContextUsageTracker(new MessageCostCache());
+	const saved = [assistant(["call-1"]), result("call-1")];
+	const rewritten = (message: AssistantMessage, extra: object): AssistantMessage => ({ ...structuredClone(message), ...extra });
+
+	// An earlier context handler rewrote the saved assistant; its timestamp and call IDs still match.
+	const relabelled = rewritten(saved[0] as AssistantMessage, { model: "relabelled" });
+	assert.deepEqual(tracker.outgoingOnly([relabelled, structuredClone(saved[1]!)], saved), [false, false]);
+
+	// An outgoing exchange that reuses the saved call ID is not the saved message.
+	const reused = rewritten(saved[0] as AssistantMessage, { timestamp: timestamp + 1, model: "outgoing" });
+	assert.deepEqual(tracker.outgoingOnly([structuredClone(saved[0]!), structuredClone(saved[1]!), reused], saved),
+		[false, false, true]);
+	// Without an exact copy, only the timestamp tells the reused call ID apart from the saved one.
+	assert.deepEqual(tracker.outgoingOnly([reused, structuredClone(saved[1]!)], saved), [true, false]);
+
+	// A rewrite whose saved position is out of order with the exact matches stays outgoing-only.
+	const savedPair = [...saved, assistant(["call-2"]), result("call-2")].map((message, index) =>
+		({ ...message, timestamp: timestamp + index }) as AssistantMessage | ToolResultMessage);
+	const movedFirst = rewritten(savedPair[0] as AssistantMessage, { model: "moved" });
+	assert.deepEqual(tracker.outgoingOnly(
+		[structuredClone(savedPair[2]!), structuredClone(savedPair[3]!), movedFirst, structuredClone(savedPair[1]!)], savedPair),
+	[false, false, true, true]);
+	assert.deepEqual(tracker.outgoingOnly(
+		[movedFirst, structuredClone(savedPair[1]!), structuredClone(savedPair[2]!), structuredClone(savedPair[3]!)], savedPair),
+	[false, false, false, false]);
+	// A rewrite moved ahead of earlier exact matches stays outgoing-only.
+	const movedLater = rewritten(savedPair[2] as AssistantMessage, { model: "moved" });
+	assert.deepEqual(tracker.outgoingOnly(
+		[movedLater, structuredClone(savedPair[0]!), structuredClone(savedPair[1]!), structuredClone(savedPair[3]!)], savedPair),
+	[true, false, false, false]);
+
+	// Two candidates for one saved assistant are ambiguous, so neither inherits its provenance.
+	const twin = rewritten(saved[0] as AssistantMessage, { model: "twin" });
+	assert.deepEqual(tracker.outgoingOnly([relabelled, twin], saved), [true, true]);
+	assert.deepEqual(tracker.outgoingOnly([structuredClone(saved[0]!), twin], saved), [false, true]);
+});

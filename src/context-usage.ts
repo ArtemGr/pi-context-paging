@@ -3,6 +3,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { calibrateResponse, type ContextTokenEstimates, type ResponseCalibration } from "./context-calibration.ts";
 import { MessageCostCache, type MessageKeyResolver } from "./context-costs.ts";
 import { DEFAULT_CHARS_PER_TOKEN, scaleTokenEstimate } from "./context-policy.ts";
+import { toolCallSignature } from "./selection-history.ts";
 
 type SnapshotMessage = {
 	message: AgentMessage;
@@ -50,6 +51,16 @@ function stableValue(value: unknown): unknown {
 			.map(([key, child]) => [key, stableValue(child)]));
 	}
 	return value;
+}
+
+/** Position of each assistant tool-call signature that occurs once; -1 marks a repeat and always fails the order check. */
+function uniqueSignaturePositions(messages: readonly AgentMessage[]): Map<string, number> {
+	const positions = new Map<string, number>();
+	messages.forEach((message, index) => {
+		const signature = toolCallSignature(message);
+		if (signature !== undefined) positions.set(signature, positions.has(signature) ? -1 : index);
+	});
+	return positions;
 }
 
 /** Links a successful provider response to the exact context snapshot selected for it. */
@@ -134,7 +145,32 @@ export class ContextUsageTracker {
 	}
 
 	outgoingOnly(messages: readonly AgentMessage[], persistentMessages: readonly AgentMessage[]): boolean[] {
-		return this.snapshot(messages, persistentMessages).map((message) => !message.persistent);
+		const positions = this.persistentPositions(messages, persistentMessages);
+		// Earlier context handlers may rewrite a saved tool call, such as display labels stripped
+		// from thinking text. Marking it outgoing would leave its saved results looking orphaned in
+		// the active turn. Accept the rewrite only as the one outgoing assistant with the signature of
+		// one saved assistant, at a saved position between its neighbouring matches. A reused call ID
+		// or a moved exchange must never become the last saved exchange in place of the newest one.
+		// Results keep exact matching: a recovered result must be costed by its replacement text.
+		const saved = uniqueSignaturePositions(persistentMessages);
+		const outgoing = uniqueSignaturePositions(messages);
+		const nextExact = new Array<number>(messages.length);
+		for (let index = messages.length - 1, next = persistentMessages.length; index >= 0; index--) {
+			nextExact[index] = next;
+			if (positions[index]! >= 0) next = positions[index]!;
+		}
+		let previous = -1;
+		return messages.map((message, index) => {
+			if (positions[index]! >= 0) {
+				previous = positions[index]!;
+				return false;
+			}
+			const signature = toolCallSignature(message);
+			const position = signature === undefined || outgoing.get(signature) !== index ? undefined : saved.get(signature);
+			if (position === undefined || position <= previous || position >= nextExact[index]!) return true;
+			previous = position;
+			return false;
+		});
 	}
 
 	recordResponse(message: AgentMessage): void {
@@ -180,20 +216,29 @@ export class ContextUsageTracker {
 		persistentMessages = messages,
 		charsPerToken = DEFAULT_CHARS_PER_TOKEN,
 	): SnapshotMessage[] {
+		const positions = this.persistentPositions(messages, persistentMessages);
+		return messages.map((message, index) => message.role === "system"
+			? { message, fingerprint: this.fingerprint(message), tokens: 0, persistent: false }
+			: {
+				message, fingerprint: this.fingerprint(message),
+				tokens: scaleTokenEstimate(this.rawEstimate(message), charsPerToken), persistent: positions[index]! >= 0,
+			});
+	}
+
+	/** Saved index of each exact in-order match, or -1 for system and outgoing-only messages. */
+	private persistentPositions(messages: readonly AgentMessage[], persistentMessages: readonly AgentMessage[]): number[] {
 		let persistentIndex = 0;
 		return messages.map((message) => {
+			if (message.role === "system") return -1;
 			const fingerprint = this.fingerprint(message);
-			if (message.role === "system") return { message, fingerprint, tokens: 0, persistent: false };
 			let candidateIndex = persistentIndex;
 			while (
 				candidateIndex < persistentMessages.length
 				&& this.fingerprint(persistentMessages[candidateIndex]!) !== fingerprint
 			) candidateIndex++;
-			const persistent = candidateIndex < persistentMessages.length;
-			if (persistent) persistentIndex = candidateIndex + 1;
-			return {
-				message, fingerprint, tokens: scaleTokenEstimate(this.rawEstimate(message), charsPerToken), persistent,
-			};
+			if (candidateIndex === persistentMessages.length) return -1;
+			persistentIndex = candidateIndex + 1;
+			return candidateIndex;
 		});
 	}
 

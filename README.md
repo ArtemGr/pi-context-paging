@@ -75,13 +75,13 @@ The model decides when to search.
 From npm:
 
 ```sh
-pi install npm:@rochecompaan/pi-context-paging@0.3.11
+pi install npm:@rochecompaan/pi-context-paging@0.3.12
 ```
 
 From the GitHub release tag:
 
 ```sh
-pi install git:github.com/rochecompaan/pi-context-paging@v0.3.11
+pi install git:github.com/rochecompaan/pi-context-paging@v0.3.12
 ```
 
 After installation, restart Pi.
@@ -108,9 +108,41 @@ To change these values, add this object to `~/.pi/agent/settings.json` or to a t
 | `enabled` | Set this to `false` to stop paging and the recovery tools. | `true` |
 | `tokenBudget` | The largest request size, in estimated tokens. A larger request causes a cut. | `128000` |
 | `trimToTokens` | The request size that a cut trims to. | 5/8 of the budget |
+| `modelOverrides` | Per-model `enabled`, `tokenBudget`, and `trimToTokens` values, keyed by exact `provider/modelId`. | None |
 
 A trusted project setting takes precedence over the global setting.
 The extension ignores project settings in untrusted projects.
+
+### Per-model overrides
+
+Paging helps only a model that calls the recovery tools.
+A model that ignores them loses the paged-out history and reads the same files again.
+Use `modelOverrides` to turn paging off for that model only.
+Models also get worse at different context sizes, so an override can set its own budget too:
+
+```json
+{
+  "contextPaging": {
+    "modelOverrides": {
+      "openrouter/deepseek/deepseek-v4.1-flash": { "enabled": false },
+      "xai/grok-4.7": { "tokenBudget": 200000 }
+    }
+  }
+}
+```
+
+The key is the exact `provider/modelId` of the model, as `/model` shows it.
+An override can set `enabled`, `tokenBudget`, and `trimToTokens`. A field that the override omits uses the top-level setting.
+If an override sets `tokenBudget` but not `trimToTokens`, the target is 5/8 of that model budget, not the top-level `trimToTokens`.
+A trusted project override replaces the global override field by field for the same model. Other global overrides still apply.
+A field with an invalid value does not apply.
+At session start, the extension shows one warning that lists override values that do not apply, unknown override fields such as `enable`, and keys that match no model Pi knows.
+A provider that an extension registers after session start can cause a key warning for its models. The override still applies once that model is active.
+
+The extension checks the active model at session start and after every model change.
+For `enabled`, the order is the session command, then the override for the active model, then `enabled`, then the default.
+A model change also resets cut state, so the new budget applies from the next request.
+With paging off for a model, Pi uses its normal automatic compaction for that model.
 
 To keep the model out of the dumb zone, set `tokenBudget` below the context size where the model gets worse.
 If your model gets worse before 128,000 tokens, lower the budget.
@@ -131,6 +163,31 @@ The extension keeps stable cuts, but it trims to the effective budget instead.
 It warns once for each budget and target pair in one Pi process.
 A restart can repeat the warning.
 
+### Virtual models
+
+A [virtual model](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/virtual-models.md) routes each request to a physical model.
+Pi does not tell extensions which physical model the current request uses.
+A router can tell the extension from `route()`, which Pi calls before paging runs:
+
+```ts
+route(request, ctx) {
+  const model = ctx.modelRegistry.find("anthropic", "claude-haiku-4-5")!;
+  pi.events.emit("context-paging:route", { version: 1, provider: model.provider, id: model.id });
+  return { model, thinkingLevel: "medium" };
+}
+```
+
+The extension uses the reported model's context window for that one request.
+Send the report from `route()` only. The extension ignores a report sent at any other time, and drops it if the request fails before paging runs.
+A switch to another routed model resets the cut, as a model switch does.
+If the reported model is not a physical model in the registry, or its window is invalid, the extension aborts the request.
+The extension ignores payloads with another `version`.
+
+Without a report, the extension uses the window that the virtual model declares.
+If the virtual model declares no window, the window is unknown, and the effective budget is `tokenBudget`.
+In both cases, set `tokenBudget` no higher than the smallest context window the router can choose.
+The extension cancels Pi's automatic compaction, so nothing else stops a request that is too large for the routed model.
+
 ## Session command
 
 Use `/context-paging` to change paging for the current session only:
@@ -148,6 +205,7 @@ A state change clears the remembered cut point and token accounting.
 Repeating `on` or `off` does not clear this state.
 
 Branch navigation, model changes, and manual compaction keep the session choice.
+The session choice also takes precedence over a model override.
 A new session, a resume, a fork, or an extension reload restores the saved settings.
 
 ### Session stats
@@ -193,7 +251,7 @@ In UI sessions, the extension publishes its effective state under the `context-p
 The text is exactly `paging on` or `paging off`, without ANSI styling.
 Custom footers can read this value from `footerData.getExtensionStatuses()`.
 
-The status reflects saved settings at session start and the current session choice after every `on` or `off` command.
+The status reflects saved settings at session start, the active model's override after every model change, and the current session choice after every `on` or `off` command.
 Repeated choices also publish the status.
 If settings fail to load, the status shows `paging off`.
 Session shutdown removes the status key. Headless sessions do not call the status UI.
@@ -337,7 +395,29 @@ Pi then summarizes the call but keeps its result, so the result has no call befo
 Paging leaves such results out of model requests when they directly follow a compaction or branch summary.
 The recovery tools still return them with their calls.
 
+Another extension's `context` handler can rewrite a saved assistant message before paging sees it.
+For example, pi-tool-display saves a label in thinking text and removes it before each model call.
+Paging still treats such a message as saved, and keeps it with its tool results, when its timestamp and complete list of tool-call IDs match exactly one saved assistant message.
+No other message sent to the model may have the same timestamp and tool-call IDs.
+The message must also keep its saved order relative to the messages that paging matches exactly.
+A rewrite that changes the timestamp or the tool-call IDs, or moves the message out of that order, is not recognized.
+Paging estimates the token cost of a rewritten message locally instead of using its measured cost.
+
 Duplicate, mismatched, and other orphan results still raise errors.
+
+Pi sets the reply limit from the token usage saved on one assistant message in the request, plus estimates of the messages after it.
+That usage was measured on the request that produced the reply.
+When paging or an earlier extension's `context` handler later removes or shortens messages before that reply, the usage still counts them, and Pi would leave too little room for the reply.
+So paging records the size of each request sent, in a small `context-paging-request-size` entry in the session, so the record survives a restart.
+It records sizes even while paging is off, so a later trim can still correct replies made in the meantime.
+In the next request, it lowers the usage of each kept reply by how much the messages before that reply have shrunk.
+Paging does this in a `context_with_system` handler, after all `context` handlers have run, so it sees the whole request, system messages included, and leaves them where they are.
+Extensions can still change which reply Pi reads, so each reply gets its own value.
+System messages count once, merged the way Pi sends them to most providers, so a changed system message does not look like removed history.
+Messages added after a reply change nothing. Content a provider may leave out counts for nothing: messages Pi does not send, such as `!!` shell output; error and aborted replies, which Pi drops before sending; images, which Pi may replace with a placeholder; and thinking, which many providers leave out of earlier turns.
+A reply that shares its timestamp with another reply keeps its measured usage.
+A reply with no record, for example from a session saved by an older version, keeps its measured usage. The reply limit can then stay too small, but never too large. A session that already stalled before this fix stays stalled, because Pi drops the cut-short replies that would get records. Start a new session in that case.
+Paging never raises the usage, so Pi's estimate can only fall. Only the request changes. The session keeps the measured usage.
 
 **The cut point.** A request within the budget needs no cut and no notice.
 When a request exceeds the budget, the extension removes the oldest history until the request is at or below the target.
@@ -417,6 +497,15 @@ Manual compaction remains available.
 A successful manual compaction resets the cut point.
 
 Read [the architecture document](docs/architecture.md) for module and lifecycle details.
+
+## Changes in 0.3.12
+
+- `modelOverrides` sets `enabled`, `tokenBudget`, and `trimToTokens` per model, keyed by exact `provider/modelId`. Use it to turn paging off for a model that does not call the recovery tools.
+- Virtual models: a router can report the routed physical model from `route()` with the `context-paging:route` event. Paging then uses that model's context window for the request.
+- `/context-paging rotate [tokens]` trims to `trimToTokens`, or to `tokens`, on the next request, even when the context is within budget. Use it after a prompt cache goes cold. A rotation that removes nothing now says whether the context is already below the target or nothing older can be removed.
+- Paging no longer aborts when another extension's `context` handler rewrites a saved assistant message, for example by removing thinking text. The timestamp and tool-call IDs must stay the same.
+- Paging no longer aborts when a compaction runs during a tool call and leaves a result without its call. It leaves that result out of model requests. The recovery tools still return it.
+- The session projection and message token costs are cached across requests, so each request does less work in long sessions.
 
 ## Changes in 0.3.11
 
@@ -601,7 +690,7 @@ pi update --extensions
 Remove the package:
 
 ```sh
-pi remove npm:@rochecompaan/pi-context-paging@0.3.11
+pi remove npm:@rochecompaan/pi-context-paging@0.3.12
 ```
 
 ## License

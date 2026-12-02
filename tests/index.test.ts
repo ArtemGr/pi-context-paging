@@ -4,9 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
-	buildSessionProjection, estimateTokens,
+	buildSessionProjection, convertToLlm, estimateTokens,
 	type RegisteredCommand, type SessionBeforeForkEvent, type SessionBeforeSwitchEvent, type SessionBeforeTreeEvent,
 } from "@earendil-works/pi-coding-agent";
+import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
+import { clampMaxTokensToContext } from "@earendil-works/pi-ai/api/simple-options";
+import { estimateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { ContextCutState } from "../src/context-cut.ts";
 import { ContextUsageTracker } from "../src/context-usage.ts";
 import { fixtureFromEntries, pagingFixture, type PagingFixture } from "./fixtures/context-cut.ts";
@@ -49,6 +52,10 @@ const result = (toolCallId: string, text: string) => ({
 	isError: false,
 	timestamp: 0,
 });
+const at = <T extends object>(message: T, timestamp: number) => ({ ...message, timestamp });
+/** What a message adds to the provider request, as Pi's reply cap counts it. */
+const sentCost = (messages: readonly object[]) =>
+	convertToLlm(messages as any).reduce((total, message) => total + estimateTokens(message), 0);
 const entry = (id: string, message: object) => ({
 	id,
 	type: "message" as const,
@@ -79,23 +86,23 @@ function createHarness(settings: Settings | null = { globalSettings: {}, project
 	let appends = 0;
 	let contextUsage: unknown;
 	let activeTools = ["small", "missing"];
-	const eventListeners = new Map<string, Array<(data: unknown) => void>>();
-	const events = {
-		on(name: string, listener: (data: unknown) => void) {
-			const list = eventListeners.get(name) ?? [];
-			list.push(listener);
-			eventListeners.set(name, list);
-		},
-		emit(name: string, data: unknown) {
-			for (const listener of eventListeners.get(name) ?? []) listener(data);
-		},
-	};
+	const listeners = new Map<string, Array<(data: unknown) => void>>();
+	const models: Array<{ provider: string; id: string; contextWindow: number }> = [];
 	const pi = {
-		events,
 		on(name: string, handler: Handler) { handlers.set(name, handler); },
+		events: {
+			on(channel: string, listener: (data: unknown) => void) {
+				listeners.set(channel, [...listeners.get(channel) ?? [], listener]);
+				return () => {};
+			},
+			emit(channel: string, data: unknown) { for (const listener of listeners.get(channel) ?? []) listener(data); },
+		},
 		registerCommand(name: string, command: Omit<RegisteredCommand, "name" | "sourceInfo">) { commands.set(name, command); },
 		registerTool(tool: any) { tools.push(tool); },
-		appendEntry() { appends++; },
+		appendEntry(customType: string, data: unknown) {
+			appends++;
+			branch = [...branch, { type: "custom", id: `custom-${appends}`, customType, data }];
+		},
 		getActiveTools: () => activeTools,
 		getAllTools: () => [
 			{ name: "small", description: "small active tool", parameters: { type: "object" } },
@@ -118,13 +125,14 @@ function createHarness(settings: Settings | null = { globalSettings: {}, project
 		getSystemPrompt: () => "system",
 		getContextUsage: () => contextUsage,
 		isProjectTrusted: () => false,
-		model: { contextWindow: 64_000 },
+		model: { contextWindow: 64_000 } as { contextWindow: number; api?: string; provider?: string; id?: string },
+		modelRegistry: { find: (provider: string, id: string) => models.find((model) => model.provider === provider && model.id === id) },
 		ui: { notify: (message: string, level: string) => notifications.push({ message, level }) },
 		abort: () => { aborts++; },
 	};
 	contextPagingExtension(pi as any, settings ?? undefined);
 	return {
-		events,
+		events: pi.events,
 		handlers,
 		commands,
 		tools,
@@ -140,6 +148,8 @@ function createHarness(settings: Settings | null = { globalSettings: {}, project
 		appendCalls: () => appends,
 		setContextUsage: (next: unknown) => { contextUsage = next; },
 		setActiveTools: (next: string[]) => { activeTools = next; },
+		addModel: (model: { provider: string; id: string; contextWindow: number }) => { models.push(model); },
+		emitEvent: (channel: string, data: unknown) => pi.events.emit(channel, data),
 	};
 }
 
@@ -255,7 +265,10 @@ test("registers only paging lifecycle handlers", () => {
 	const harness = createHarness();
 	assert.equal(harness.tools.length, 4);
 	assert.deepEqual([...harness.handlers.keys()].sort(), [
+		"agent_end",
 		"context",
+		"context_with_system",
+		"message_end",
 		"model_select",
 		"session_before_compact",
 		"session_compact",
@@ -263,6 +276,7 @@ test("registers only paging lifecycle handlers", () => {
 		"session_start",
 		"session_tree",
 		"turn_end",
+		"turn_start",
 	]);
 	assert.equal(harness.handlers.has("session_before_tree"), false);
 });
@@ -464,6 +478,506 @@ test("keeps persistent requests, outgoing instructions, and protected tool conti
 	assert.equal(hasMarker(selection.messages, "PROTECTED_RESULT"), true);
 	assert.equal(hasMarker(selection.messages, "outgoing extension instruction"), true);
 	assert.equal(harness.abortCalls(), 0);
+});
+
+test("keeps an active tool exchange whose saved assistant was rewritten by an earlier context handler", async () => {
+	const harness = createHarness();
+	const request = user("ACTIVE_REQUEST");
+	const thinkingCall = (thinking: string) => ({
+		role: "assistant" as const,
+		content: [
+			{ type: "thinking" as const, thinking, thinkingSignature: "{\"id\":\"rs_1\"}" },
+			{ type: "toolCall" as const, id: "relabelled-call", name: "read", arguments: { path: "src/file.ts" } },
+		],
+		timestamp: 0,
+	});
+	// pi-tool-display saves a display label in thinking text and strips it before each model call.
+	const saved = thinkingCall("\u001b[38;2;167;152;215mThinking:\u001b[39m **Reading the file**");
+	const outgoing = thinkingCall("**Reading the file**");
+	const toolResult = result("relabelled-call", "RELABELLED_RESULT");
+	harness.setBranch([entry("request", request), entry("call", saved), entry("result", toolResult)]);
+
+	const selection = await emit(harness, "context", { messages: [request, outgoing, toolResult] }) as any;
+
+	assert.equal(harness.abortCalls(), 0, harness.notifications.map(({ message }) => message).join("\n"));
+	assert.deepEqual(selection.messages, [request, outgoing, toolResult]);
+});
+
+test("a rewritten tool call moved out of saved order does not displace the newest unread result", async () => {
+	const harness = createHarness({
+		globalSettings: { contextPaging: { enabled: true, tokenBudget: 800 } },
+		projectTrusted: false,
+	});
+	const request = user("ACTIVE_REQUEST");
+	const thinkingCall = (id: string, thinking: string, timestamp: number) => ({
+		role: "assistant" as const,
+		content: [
+			{ type: "thinking" as const, thinking, thinkingSignature: `{"id":"rs_${id}"}` },
+			{ type: "toolCall" as const, id, name: "read", arguments: { path: `${id}.ts` } },
+		],
+		timestamp,
+	});
+	const label = "\u001b[38;2;167;152;215mThinking:\u001b[39m ";
+	const older = thinkingCall("older-call", `${label}**Older**`, 1);
+	const olderResult = result("older-call", `OLDER_RESULT ${"x".repeat(1_600)}`);
+	const newest = thinkingCall("newest-call", `${label}**Newest**`, 2);
+	const newestResult = result("newest-call", `NEWEST_RESULT ${"x".repeat(1_600)}`);
+	harness.setBranch([
+		entry("request", request), entry("older", older), entry("older-result", olderResult),
+		entry("newest", newest), entry("newest-result", newestResult),
+	]);
+	// An earlier handler strips the older label and moves that exchange after the newest one.
+	const movedOlder = thinkingCall("older-call", "**Older**", 1);
+
+	const selection = await emit(harness, "context", {
+		messages: [request, newest, newestResult, movedOlder, olderResult],
+	}) as any;
+
+	assert.equal(harness.abortCalls(), 0, harness.notifications.map(({ message }) => message).join("\n"));
+	assert.equal(hasMarker(selection.messages, "NEWEST_RESULT"), true, "the newest unread result reaches the model");
+});
+
+test("replaying a cut after turn completion keeps a rewritten call and its replaced result together", async () => {
+	const harness = createHarness({
+		globalSettings: { contextPaging: { enabled: true, tokenBudget: 1_200, trimToTokens: 450 } },
+		projectTrusted: false,
+	});
+	const at = (message: object, timestamp: number) => ({ ...message, timestamp });
+	const call = (id: string) => ({ type: "toolCall" as const, id, name: "read", arguments: { path: `${id}.ts` } });
+	const thinkingCall = (thinking: string) => ({ role: "assistant" as const, content: [{ type: "thinking" as const, thinking }, call("call-a")], timestamp: 4 });
+	const journal = [
+		at(user(`OLD_REQUEST ${"x".repeat(3_200)}`), 1), at(assistant("OLD_REPLY"), 2), at(user("ACTIVE_REQUEST"), 3),
+		thinkingCall("Thinking: reading A"), at(result("call-a", "ORIGINAL_A"), 5),
+		{ role: "assistant" as const, content: [call("call-b")], timestamp: 6 }, at(result("call-b", `RESULT_B ${"b".repeat(1_000)}`), 7),
+	];
+	// An earlier handler strips the thinking label, and the result A sent to the model differs from the saved one.
+	const outgoing = [...journal];
+	outgoing[3] = thinkingCall("reading A");
+	outgoing[4] = at(result("call-a", `REPLACEMENT_A ${"a".repeat(1_400)}`), 5);
+	const tail = [at(assistant("COMPLETED_REPLY"), 8), at(user("NEXT_REQUEST"), 9)];
+	const hasCallA = (messages: any[]) => messages.some((message) => message.role === "assistant"
+		&& message.content.some((block: any) => block.type === "toolCall" && block.id === "call-a"));
+	const hasResultA = (messages: any[]) => messages.some((message) => message.role === "toolResult" && message.toolCallId === "call-a");
+
+	harness.setBranch(journal.map((message, index) => entry(`entry-${index}`, message)));
+	const active = await emit(harness, "context", { messages: structuredClone(outgoing) }) as any;
+	assert.equal(hasResultA(active.messages), hasCallA(active.messages), "the active request keeps call A and result A paired");
+
+	harness.setBranch([...journal, ...tail].map((message, index) => entry(`entry-${index}`, message)));
+	const completed = await emit(harness, "context", { messages: structuredClone([...outgoing, ...tail]) }) as any;
+	assert.equal(harness.abortCalls(), 0, harness.notifications.map(({ message }) => message).join("\n"));
+	assert.equal(hasResultA(completed.messages), hasCallA(completed.messages), "the replayed cut keeps call A and result A paired");
+	assert.equal(hasMarker(completed.messages, "NEXT_REQUEST"), true);
+});
+
+// The reply was measured while the old request was still in context, so its usage counts it.
+const staleUsage = () => Object.freeze({ input: 1_100, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 1_150 });
+const usageOf = (tokens: number) => Object.freeze({ input: tokens - 50, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: tokens });
+const SYSTEM = Object.freeze({ role: "system" as const, content: "SYSTEM_PROMPT", timestamp: 0 });
+const piEstimate = (messages: readonly object[]) => estimateContextTokens(convertToLlm(messages as any)).tokens;
+const pagingSettings = (tokenBudget: number, trimToTokens: number) =>
+	({ globalSettings: { contextPaging: { enabled: true, tokenBudget, trimToTokens } }, projectTrusted: false });
+
+/**
+ * Runs one request through both hooks as Pi's runner does: `context` sees the request without system
+ * messages, and Pi restores them afterwards. When the handler returned different message objects, Pi
+ * keeps one combined system message at the head. `context_with_system` then sees the full request.
+ * Returns the full request.
+ */
+async function send(harness: ReturnType<typeof createHarness>, full: readonly any[]) {
+	const visible = full.filter((message) => message.role !== "system");
+	const returned = (await emit(harness, "context", { messages: visible }) as any)?.messages ?? visible;
+	const same = returned.length === visible.length && returned.every((message: any, index: number) => message === visible[index]);
+	const head = getCurrentSystemMessage(full as any);
+	const restored = same ? [...full] : head ? [head, ...returned] : returned;
+	const sent = (await emit(harness, "context_with_system", { messages: restored }) as any)?.messages ?? restored;
+	assert.equal(harness.abortCalls(), 0, harness.notifications.map(({ message }) => message).join("\n"));
+	return sent;
+}
+
+const saveBranch = (harness: ReturnType<typeof createHarness>, messages: readonly object[]) =>
+	harness.setBranch(messages.map((message, index) => entry(`entry-${index}`, message)));
+
+/** Ends a reply as Pi does: extensions see `message_end` first, then Pi saves the message. */
+async function endReply(harness: ReturnType<typeof createHarness>, reply: object) {
+	await emit(harness, "message_end", { type: "message_end", message: reply });
+	harness.setBranch([...harness.branch(), entry(`reply-${harness.branch().length}`, reply)]);
+}
+
+/** Sends `first`, ends `reply` for it, then sends `second` in the same session. */
+async function afterMeasuredReply(first: readonly object[], reply: any, second: readonly object[], budget = [50_000, 40_000]) {
+	const harness = createHarness(pagingSettings(budget[0]!, budget[1]!));
+	saveBranch(harness, first);
+	const firstSent = await send(harness, first);
+	await endReply(harness, reply);
+	const sent = await send(harness, second) as any[];
+	return { harness, firstSent, sent };
+}
+
+/** Starts a new process on a saved branch, as after a restart. */
+async function restart(branch: readonly object[], budget: readonly number[]) {
+	const harness = createHarness(pagingSettings(budget[0]!, budget[1]!));
+	harness.setBranch([...branch]);
+	await emit(harness, "session_start", { type: "session_start", reason: "resume" });
+	return harness;
+}
+
+const TRIM_BUDGET = [1_500, 1_000];
+
+/** A measured reply, then a request that paging trims. */
+async function recordedTrim(t: any, beforeReply: readonly object[] = []) {
+	const records = t.mock.method(ContextUsageTracker.prototype, "recordSelection");
+	const first = [
+		SYSTEM, at(user(`OLD_REQUEST ${"x".repeat(4_000)}`), 1), at(assistant("OLD_REPLY"), 2),
+		...beforeReply, at(user("MID_REQUEST"), 4),
+	];
+	const reply = at(assistant("MID_REPLY", usageOf(1_350)), 5);
+	const second = [...first, reply, at(user(`NEW_REQUEST ${"n".repeat(2_000)}`), 6)];
+	const { harness, firstSent, sent } = await afterMeasuredReply(first, reply, second, TRIM_BUDGET);
+	assert.equal(hasMarker(firstSent, "OLD_REQUEST"), true, "the first request fits the budget");
+	assert.equal(hasMarker(sent, "OLD_REQUEST"), false, "paging trims the old request");
+	const kept = sent.findIndex((message: any) => marker(message) === "MID_REPLY");
+	assert.ok(kept > 0, "the measured reply is kept");
+	const removed = sentCost(firstSent) - sentCost(sent.slice(0, kept));
+	const recorded = records.mock.calls.at(-1)!.arguments[0] as any[];
+	return { harness, second, reply, sent, recorded, removed, trailing: sentCost(sent.slice(kept + 1)) };
+}
+
+test("after a trim, a recorded reply is lowered by exactly the history removed since it was measured", async (t) => {
+	const { reply, sent, recorded, removed, trailing } = await recordedTrim(t);
+
+	assert.ok(removed > 700, `removed ${removed}`);
+	assert.equal(piEstimate(sent), 1_350 - removed + trailing);
+	assert.deepEqual(reply.usage, usageOf(1_350), "the saved message keeps its measured usage");
+	const tracked = recorded.find((message) => marker(message) === "MID_REPLY");
+	assert.deepEqual(tracked.usage, usageOf(1_350), "the usage tracker records the measured usage");
+});
+
+test("after a trim, output left out of the provider request takes no room from the reply", async (t) => {
+	const shell = {
+		role: "bashExecution" as const, command: "cat notes.txt", output: "s".repeat(600), exitCode: 0,
+		cancelled: false, truncated: false, excludeFromContext: true, timestamp: 4,
+	};
+	const withShell = convertToLlm((await recordedTrim(t, [shell])).sent);
+	const without = convertToLlm((await recordedTrim(t)).sent);
+
+	const sent = estimateContextTokens(without).tokens;
+	assert.equal(estimateContextTokens(withShell).tokens, sent, "Pi counts only what reaches the provider");
+	const model = { contextWindow: sent + 8_000 } as any;
+	assert.equal(clampMaxTokensToContext(model, { messages: withShell } as any, 16_384), 8_000 - 4_096);
+});
+
+test("request sizes are saved in the session, so a restart sends what a live session sends", async (t) => {
+	const { harness, second, sent } = await recordedTrim(t);
+	const records = harness.branch().filter((item: any) => item.type === "custom");
+	assert.deepEqual(records.map((item: any) => item.customType), ["context-paging-request-size"]);
+
+	const restarted = await restart(harness.branch(), TRIM_BUDGET);
+	const trimmed = await send(restarted, second);
+	assert.deepEqual(trimmed, sent);
+
+	// This reply is measured on a request paging had already trimmed. After a restart it must be
+	// lowered only by what shrank since, not by the earlier trim a second time.
+	const reply = at(assistant("NEW_REPLY", usageOf(900)), 7);
+	await endReply(restarted, reply);
+	const next = [...second, reply, at(user("FOLLOW_UP"), 8)];
+	const live = await send(restarted, next);
+	const reloaded = await restart(restarted.branch(), TRIM_BUDGET);
+	const again = await send(reloaded, next);
+	assert.deepEqual(again, live);
+	const kept = again.findIndex((message: any) => marker(message) === "NEW_REPLY");
+	const shrunk = sentCost(trimmed) - sentCost(again.slice(0, kept));
+	assert.ok(shrunk >= 0);
+	assert.equal(piEstimate(again), 900 - shrunk + sentCost(again.slice(kept + 1)));
+});
+
+test("a system change before the reply is not mistaken for removed history", async () => {
+	// Pi sends system messages merged into one head, so the replaced section text was never measured.
+	const system = { ...SYSTEM, sections: { project_context: `CONTEXT ${"p".repeat(8_000)}` } };
+	const patch = { role: "system" as const, content: "", sections: { project_context: "CONTEXT short" }, timestamp: 3 };
+	const first = [
+		system, at(user(`OLD_REQUEST ${"x".repeat(4_000)}`), 1), at(assistant("OLD_REPLY"), 2), patch, at(user("MID_REQUEST"), 4),
+	];
+	const merged = (messages: readonly any[]) => {
+		const head = getCurrentSystemMessage(messages as any);
+		return (head ? estimateTokens(head as any) : 0) + sentCost(messages.filter((message) => message.role !== "system"));
+	};
+	const harness = createHarness(pagingSettings(TRIM_BUDGET[0]!, TRIM_BUDGET[1]!));
+	saveBranch(harness, first);
+	const firstSent = await send(harness, first);
+	assert.equal(firstSent.filter((message: any) => message.role === "system").length, 2, "the first request keeps system messages in place");
+	const reply = at(assistant("MID_REPLY", usageOf(merged(firstSent))), 5);
+	await endReply(harness, reply);
+	const sent = await send(harness, [...first, reply, at(user(`NEW_REQUEST ${"n".repeat(2_000)}`), 6)]);
+	assert.equal(hasMarker(sent, "OLD_REQUEST"), false, "paging trims the old request");
+
+	const kept = sent.findIndex((message: any) => marker(message) === "MID_REPLY");
+	assert.equal(sent[kept].usage.totalTokens, merged(sent.slice(0, kept)), "usage matches the merged prefix that is sent");
+});
+
+test("sizes recorded while paging was off let a later trim lower usage", async () => {
+	const harness = createHarness(pagingSettings(TRIM_BUDGET[0]!, TRIM_BUDGET[1]!));
+	await runPagingCommand(harness, "off");
+	const first = [
+		SYSTEM, at(user(`OLD_REQUEST ${"x".repeat(4_000)}`), 1), at(assistant("OLD_REPLY"), 2), at(user("MID_REQUEST"), 3),
+	];
+	saveBranch(harness, first);
+	const firstSent = await send(harness, first);
+	assert.deepEqual(firstSent, first, "paging off leaves the request unchanged");
+	const reply = at(assistant("MID_REPLY", usageOf(1_350)), 5);
+	await endReply(harness, reply);
+	assert.equal(harness.branch().filter((item: any) => item.type === "custom").length, 1, "the size is saved while paging is off");
+
+	await runPagingCommand(harness, "on");
+	const sent = await send(harness, [...first, reply, at(user(`NEW_REQUEST ${"n".repeat(2_000)}`), 6)]);
+	assert.equal(hasMarker(sent, "OLD_REQUEST"), false, "paging trims the old request");
+	const kept = sent.findIndex((message: any) => marker(message) === "MID_REPLY");
+	const removed = sentCost(firstSent) - sentCost(sent.slice(0, kept));
+	assert.ok(removed > 700, `removed ${removed}`);
+	assert.equal(piEstimate(sent), 1_350 - removed + sentCost(sent.slice(kept + 1)));
+});
+
+test("an aborted reply that providers drop earns no room when paging removes it", async () => {
+	const harness = createHarness(pagingSettings(50_000, 40_000));
+	await runPagingCommand(harness, "off");
+	const partial = at({ ...assistant(`PARTIAL ${"a".repeat(24_000)}`, usageOf(0), "aborted") }, 2);
+	const first = [SYSTEM, at(user("FIRST"), 1), partial, at(user("RETRY"), 3)];
+	saveBranch(harness, first);
+	await send(harness, first);
+	const reply = at(assistant("REPLY", usageOf(1_000)), 4);
+	await endReply(harness, reply);
+
+	await runPagingCommand(harness, "on");
+	const sent = await send(harness, [...first, reply, at(user("NEXT_REQUEST"), 5)]);
+	assert.equal(hasMarker(sent, "PARTIAL"), false, "paging leaves out the aborted reply");
+	assert.equal(sent.find((message: any) => marker(message) === "REPLY"), reply, "usage stays measured");
+});
+
+test("thinking from an earlier turn earns no room when it is removed", async () => {
+	const thought = at({
+		role: "assistant" as const, stopReason: "stop", usage: usageOf(100),
+		content: [{ type: "thinking" as const, thinking: "t".repeat(8_000) }, { type: "text" as const, text: "OLD_REPLY" }],
+	}, 2);
+	const first = [SYSTEM, at(user("OLD_REQUEST"), 1), thought, at(user("MID_REQUEST"), 3)];
+	const reply = at(assistant("MID_REPLY", usageOf(1_000)), 4);
+	const next = at(user("NEXT_REQUEST"), 5);
+	// An earlier handler deletes the old turn; only its text was measured.
+	const { sent } = await afterMeasuredReply(first, reply, [SYSTEM, at(user("MID_REQUEST"), 3), reply, next]);
+	const textOnly = { ...thought, content: [thought.content[1]] };
+	const removed = sentCost([first[1]!]) + estimateTokens(textOnly as any);
+	assert.equal(piEstimate(sent), 1_000 - removed + estimateTokens(next as any));
+});
+
+test("a model switch while a reply streams keeps that reply's size", async () => {
+	const harness = createHarness(pagingSettings(50_000, 40_000));
+	const request = [SYSTEM, at(user("PROMPT"), 1)];
+	saveBranch(harness, request);
+	await send(harness, request);
+	await emit(harness, "model_select", {});
+	await endReply(harness, at(assistant("REPLY", usageOf(500)), 2));
+	assert.deepEqual(harness.branch().filter((item: any) => item.type === "custom").map((item: any) => item.data.replyTimestamp), [2]);
+});
+
+test("a timestamp recorded twice in the session gives that reply no size", async (t) => {
+	const { harness, second, reply } = await recordedTrim(t);
+	const record = harness.branch().find((item: any) => item.type === "custom");
+	const restarted = await restart([...harness.branch(), { ...record, id: "duplicate-record" }], TRIM_BUDGET);
+	const sent = await send(restarted, second);
+	assert.equal(sent.find((message: any) => marker(message) === "MID_REPLY"), reply);
+});
+
+test("every recorded reply is lowered, not only the newest", async () => {
+	const oldRequest = at(user(`OLD_REQUEST ${"o".repeat(4_000)}`), 1);
+	const first = [SYSTEM, oldRequest, at(user("FIRST"), 2)];
+	const firstReply = at(assistant("FIRST_REPLY", usageOf(1_100)), 3);
+	const second = [...first, firstReply, at(user("SECOND"), 4)];
+	const secondReply = at(assistant("SECOND_REPLY", usageOf(1_200)), 5);
+	const next = at(user("NEXT_REQUEST"), 6);
+	const harness = createHarness(pagingSettings(50_000, 40_000));
+	saveBranch(harness, first);
+	await send(harness, first);
+	await endReply(harness, firstReply);
+	await send(harness, second);
+	await endReply(harness, secondReply);
+	// An earlier handler deletes the old request before both replies.
+	const sent = await send(harness, [SYSTEM, ...second.slice(2), secondReply, next]);
+	const removed = estimateTokens(oldRequest as any);
+	assert.equal(sent.find((message: any) => marker(message) === "FIRST_REPLY").usage.totalTokens, 1_100 - removed);
+	assert.equal(sent.find((message: any) => marker(message) === "SECOND_REPLY").usage.totalTokens, 1_200 - removed);
+});
+
+test("past the record limit, the oldest sizes are dropped and the newest kept", async (t) => {
+	const { harness, second, sent } = await recordedTrim(t);
+	const record = harness.branch().find((item: any) => item.type === "custom");
+	// Older records for replies not in the request, saved before the real one.
+	const older = Array.from({ length: 300 }, (_, index) => ({
+		...record, id: `older-${index}`, data: { replyTimestamp: 1_000_000 + index, tokens: 1 },
+	}));
+	const restarted = await restart([...older, ...harness.branch()], TRIM_BUDGET);
+	assert.deepEqual(await send(restarted, second), sent, "the newest record still lowers usage");
+});
+
+test("request sizes survive a model switch", async () => {
+	const prompt = at(user(`SKILL_PROMPT ${"k".repeat(8_000)}`), 1);
+	const reply = at(assistant("SKILL_REPLY", usageOf(2_500)), 2);
+	const next = at(user("NEXT_REQUEST"), 3);
+	const stub = { ...prompt, content: "SKILL_PROMPT [stubbed]" };
+	const harness = createHarness(pagingSettings(50_000, 40_000));
+	saveBranch(harness, [SYSTEM, prompt]);
+	const first = await send(harness, [SYSTEM, prompt]);
+	await endReply(harness, reply);
+	await emit(harness, "model_select", {});
+	const sent = await send(harness, [SYSTEM, stub, reply, next]);
+	assert.equal(piEstimate(sent), 2_500 - (sentCost(first) - sentCost([SYSTEM, stub])) + sentCost([next]));
+});
+
+test("a reply without a recorded size keeps its measured usage", async () => {
+	// A session saved before paging recorded sizes: an earlier handler stubs the prompt, and saved
+	// system messages that the `context` event leaves out were sent too.
+	const prompt = user(`SKILL_PROMPT ${"k".repeat(8_000)}`);
+	const reply = assistant("SKILL_REPLY", staleUsage());
+	const next = user("NEXT_REQUEST");
+	const stub = { ...prompt, content: "SKILL_PROMPT [stubbed]" };
+	const bigSystem = { ...SYSTEM, content: `SYSTEM_PROMPT ${"y".repeat(2_000)}` };
+	const harness = await restart([bigSystem, prompt, reply, next].map((message, index) => entry(`entry-${index}`, message)), [10_000, 8_000]);
+	const sent = await send(harness, [bigSystem, stub, reply, next]);
+	assert.equal(sent[2], reply);
+});
+
+test("measured usage never rises when an earlier handler adds messages before the reply", async () => {
+	const prompt = at(user("PROMPT"), 1);
+	const lowReply = at(assistant("REPLY", usageOf(60)), 2);
+	const injected = at(user(`INJECTED ${"i".repeat(2_000)}`), 1);
+	const next = at(user("NEXT_REQUEST"), 3);
+	const { sent } = await afterMeasuredReply([SYSTEM, prompt], lowReply, [SYSTEM, prompt, injected, lowReply, next]);
+	assert.equal(sent[3], lowReply);
+});
+
+test("lowering usage keeps system messages where they were", async () => {
+	const prompt = at(user(`SKILL_PROMPT ${"k".repeat(8_000)}`), 1);
+	const update = at({ role: "system" as const, content: "SYSTEM_UPDATE", timestamp: 0 }, 2);
+	const reply = at(assistant("SKILL_REPLY", usageOf(2_500)), 3);
+	const next = at(user("NEXT_REQUEST"), 4);
+	// An earlier handler stubs the prompt in place, so the `context` event keeps its message objects.
+	const stub = { ...prompt, content: "SKILL_PROMPT [stubbed]" };
+	const { sent } = await afterMeasuredReply([SYSTEM, prompt, update], reply, [SYSTEM, stub, update, reply, next]);
+
+	assert.deepEqual(sent.map((message: any) => message.role), ["system", "user", "system", "assistant", "user"]);
+	assert.ok(sent[3].usage.totalTokens < 2_500, "the reply's usage is lowered");
+});
+
+test("a reply whose timestamp is not unique keeps its measured usage", async () => {
+	const first = at(user("FIRST"), 1);
+	const firstReply = at(assistant("FIRST_REPLY", staleUsage()), 5);
+	const second = at(user(`SECOND ${"s".repeat(4_000)}`), 6);
+	const secondReply = at(assistant("SECOND_REPLY", usageOf(1_400)), 5);
+	const next = at(user("NEXT_REQUEST"), 7);
+	const stub = { ...second, content: "SECOND [stubbed]" };
+	// The recorded size belongs to the second reply, but its timestamp also matches the first.
+	const { sent } = await afterMeasuredReply(
+		[SYSTEM, first, firstReply, second], secondReply, [SYSTEM, first, firstReply, stub, secondReply, next],
+	);
+	assert.equal(sent[2], firstReply);
+	assert.equal(sent[4], secondReply);
+});
+
+test("a failure while lowering usage warns and sends measured usage", async () => {
+	const harness = createHarness(pagingSettings(10_000, 8_000));
+	const reply = at(assistant("REPLY", staleUsage()), 2);
+	const messages = [SYSTEM, at(user("PROMPT"), 1), reply, at(user("NEXT_REQUEST"), 3)];
+	saveBranch(harness, messages);
+	await emit(harness, "context", { messages: messages.slice(1) });
+	// A later handler left a malformed message that paging cannot size.
+	const result = await emit(harness, "context_with_system", { messages: [...messages, { role: "user", content: null, timestamp: 4 }] });
+
+	assert.equal(result, undefined, "Pi sends the request as it was");
+	assert.equal(harness.abortCalls(), 0);
+	assert.ok(harness.notifications.some(({ message, level }) => level === "warning" && message.includes("reply limit")));
+});
+
+test("measured usage is lowered by exactly what an earlier handler removed before the reply", async () => {
+	const oldRequest = at(user(`OLD_REQUEST ${"o".repeat(4_000)}`), 1);
+	const oldReply = at(assistant("OLD_REPLY"), 2);
+	const shell = {
+		role: "bashExecution" as const, command: "cat notes.txt", output: "s".repeat(4_000), exitCode: 0,
+		cancelled: false, truncated: false, excludeFromContext: true, timestamp: 3,
+	};
+	const request = at(user("MID_REQUEST"), 4);
+	const measured = usageOf(5_050);
+	const reply = at(assistant("MID_REPLY", measured), 5);
+	const next = at(user("NEXT_REQUEST"), 6);
+	const first = [SYSTEM, oldRequest, oldReply, shell, request];
+
+	// An earlier handler deletes the old turn: the rest is an exact subsequence of the saved session.
+	const deleted = (await afterMeasuredReply(first, reply, [SYSTEM, shell, request, reply, next])).sent;
+	const removed = estimateTokens(oldRequest as any) + estimateTokens(oldReply as any);
+	// The `!!` output was left out of the measured request too, so it must not be subtracted again.
+	assert.equal(piEstimate(deleted), 5_050 - removed + estimateTokens(next as any));
+	assert.deepEqual(reply.usage, measured, "the saved reply keeps its measured usage");
+
+	// Messages added after the reply leave the measured prefix, and so its usage, alone.
+	const added = at(user(`ADDED_AFTER ${"a".repeat(400)}`), 6);
+	const appended = (await afterMeasuredReply(first, reply, [...first, reply, added, next])).sent;
+	assert.equal(appended[5], reply, "usage stays measured when only later messages change");
+});
+
+test("measured usage follows a tool call that an earlier handler shortened", async () => {
+	const request = at(user("REQUEST"), 1);
+	const longCall = toolAssistant("call-1");
+	const call = at({
+		...longCall, content: [{ ...longCall.content[0], arguments: { path: "x".repeat(4_000) } }],
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 }, stopReason: "toolUse",
+	}, 2);
+	const output = at(result("call-1", "RESULT"), 3);
+	const reply = at(assistant("REPLY", usageOf(3_050)), 4);
+	const next = at(user("NEXT_REQUEST"), 5);
+	const shortened = { ...call, content: [{ ...call.content[0], arguments: { path: "x" } }] };
+
+	const { sent } = await afterMeasuredReply([SYSTEM, request, call, output], reply, [SYSTEM, request, shortened, output, reply, next]);
+	const shrunk = estimateTokens(call as any) - estimateTokens(shortened as any);
+	assert.ok(shrunk > 900);
+	assert.equal(piEstimate(sent), 3_050 - shrunk + estimateTokens(next as any));
+});
+
+test("removing images that Pi may never have sent earns the reply no room", async () => {
+	const image = { type: "image" as const, data: "i".repeat(8_000), mimeType: "image/png" };
+	const request = at({ role: "user" as const, content: [{ type: "text" as const, text: "LOOK" }, ...Array(8).fill(image)], timestamp: 1 }, 1);
+	const reply = at(assistant("REPLY", usageOf(20_050)), 2);
+	const next = at(user("NEXT_REQUEST"), 3);
+	// With `images.blockImages`, Pi sends this same placeholder in place of the images.
+	const blocked = { ...request, content: [{ type: "text" as const, text: "LOOK" }, { type: "text" as const, text: "Image reading is disabled." }] };
+
+	const { sent } = await afterMeasuredReply([SYSTEM, request], reply, [SYSTEM, blocked, reply, next]);
+	assert.equal(sent[2], reply);
+});
+
+test("paging never raises the usage of any reply, whichever one Pi reads", async () => {
+	// A stub newer than the last reply makes Pi read the earlier reply instead.
+	const prompt = at(user(`PROMPT ${"p".repeat(8_000)}`), 1);
+	const early = at(assistant("EARLY_REPLY", staleUsage()), 2);
+	const savedPrompt = at(user(`SAVED ${"q".repeat(8_000)}`), 10);
+	const stub = { ...savedPrompt, content: "SAVED [stubbed]" };
+	const late = at(assistant("LATE_REPLY", usageOf(50_000)), 3);
+	const next = at(user("NEXT_REQUEST"), 4);
+	const outgoing = [SYSTEM, prompt, early, stub, late, next];
+	const { sent } = await afterMeasuredReply([SYSTEM, prompt, early, savedPrompt], late, outgoing);
+
+	assert.ok(piEstimate(sent) <= piEstimate(outgoing), "paging never raises Pi's estimate");
+	assert.equal(sent[2], early, "a reply without a recorded size keeps its measured usage");
+	assert.ok(sent[4].usage.totalTokens < 50_000, "the recorded reply is lowered");
+});
+
+test("a skipped reply without usage does not abort the request", async () => {
+	const prompt = at(user("PROMPT"), 100);
+	const imported = { ...at(assistant("IMPORTED"), 50), usage: null };
+	const savedPrompt = at(user(`SAVED ${"q".repeat(8_000)}`), 150);
+	const stub = { ...savedPrompt, content: "STUB" };
+	const reply = at(assistant("REPLY", usageOf(2_500)), 200);
+	const next = at(user("NEXT_REQUEST"), 300);
+	const { sent } = await afterMeasuredReply(
+		[SYSTEM, prompt, imported, savedPrompt], reply, [SYSTEM, prompt, imported, stub, reply, next],
+	);
+	assert.ok(piEstimate(sent) < 2_500);
 });
 
 test("uses measured anchors across repeated paged requests with a protected tool continuation", async () => {
@@ -1233,6 +1747,142 @@ test("model switches preserve a committed frontier and still advance for smaller
 	assert.equal(harness.abortCalls(), 0);
 });
 
+test("a virtual model without a declared window pages to the configured budget", async () => {
+	const harness = createHarness({ globalSettings: { contextPaging: { tokenBudget: 64_000 } }, projectTrusted: false });
+	const messages = ["VIRTUAL_A", "VIRTUAL_B", "VIRTUAL_C"].flatMap((id) => [user(id), assistant(`${id} ${"x".repeat(240_000)}`)]);
+	messages.push(user("VIRTUAL_ACTIVE"));
+	harness.setBranch(messages.map((message, index) => entry(`virtual-${index}`, message)));
+	Object.assign(harness.ctx.model, { api: "pi-virtual", contextWindow: 0 });
+	const selected = await emit(harness, "context", { messages }) as any;
+	assert.equal(harness.abortCalls(), 0);
+	assert.deepEqual(harness.notifications.filter((item) => item.level === "error"), []);
+	assert.equal(hasMarker(selected.messages, "VIRTUAL_C"), false);
+	assert.equal(hasMarker(selected.messages, "VIRTUAL_ACTIVE"), true);
+});
+
+test("a physical model with a zero window still aborts the provider call", async () => {
+	const harness = createHarness({ globalSettings: { contextPaging: { tokenBudget: 128_000 } }, projectTrusted: false });
+	const messages = [user("PHYSICAL_ACTIVE")];
+	harness.setBranch(messages.map((message, index) => entry(`physical-${index}`, message)));
+	harness.ctx.model.contextWindow = 0;
+	await emit(harness, "context", { messages });
+	assert.equal(harness.abortCalls(), 1);
+	assert.ok(harness.notifications.some((item) => item.level === "error" && /context-window estimate is invalid/.test(item.message)));
+});
+
+function routedFixture() {
+	const harness = createHarness({ globalSettings: { contextPaging: { tokenBudget: 128_000 } }, projectTrusted: false });
+	Object.assign(harness.ctx.model, { api: "pi-virtual", provider: "router", id: "auto", contextWindow: 128_000 });
+	harness.addModel({ provider: "lab", id: "large", contextWindow: 128_000 });
+	harness.addModel({ provider: "lab", id: "small", contextWindow: 64_000 });
+	const messages = ["ROUTE_A", "ROUTE_B", "ROUTE_C"].flatMap((id) => [user(id), assistant(`${id} ${"x".repeat(240_000)}`)]);
+	messages.push(user("ROUTE_ACTIVE"));
+	harness.setBranch(messages.map((message, index) => entry(`route-${index}`, message)));
+	// Pi emits turn_start before every request, then calls route() in prepareRequest.
+	const start = async () => { await emit(harness, "turn_start", { type: "turn_start" }); };
+	const report = (route: unknown) => { harness.emitEvent("context-paging:route", route); };
+	const page = async () => await emit(harness, "context", { messages: structuredClone(messages) }) as any;
+	const request = async (route?: unknown) => {
+		await start();
+		if (route !== undefined) report(route);
+		return await page();
+	};
+	return { harness, request, start, report, page };
+}
+
+test("a reported route sets the window for that request, in both size directions", async () => {
+	const { harness, request } = routedFixture();
+	const large = await request({ version: 1, provider: "lab", id: "large" });
+	assert.equal(hasMarker(large.messages, "ROUTE_C"), true);
+	const small = await request({ version: 1, provider: "lab", id: "small" });
+	assert.equal(hasMarker(small.messages, "ROUTE_C"), false);
+	assert.equal(hasMarker(small.messages, "ROUTE_ACTIVE"), true);
+	const largeAgain = await request({ version: 1, provider: "lab", id: "large" });
+	assert.equal(hasMarker(largeAgain.messages, "ROUTE_C"), true);
+	assert.equal(harness.abortCalls(), 0);
+});
+
+test("a route report applies to one request only", async () => {
+	const { harness, request } = routedFixture();
+	harness.ctx.model.contextWindow = 0;
+	const small = await request({ version: 1, provider: "lab", id: "small" });
+	assert.equal(hasMarker(small.messages, "ROUTE_C"), false);
+	const unreported = await request();
+	assert.equal(hasMarker(unreported.messages, "ROUTE_C"), true);
+	assert.equal(harness.abortCalls(), 0);
+});
+
+test("route reports are ignored for physical models and unknown payloads", async () => {
+	const { harness, request } = routedFixture();
+	for (const route of [{ version: 2, provider: "lab", id: "small" }, { version: 1, provider: "lab" }, "lab/small"]) {
+		const selected = await request(route);
+		assert.equal(hasMarker(selected.messages, "ROUTE_C"), true);
+	}
+	Object.assign(harness.ctx.model, { api: "lab-api", provider: "lab", id: "large" });
+	const physical = await request({ version: 1, provider: "lab", id: "small" });
+	assert.equal(hasMarker(physical.messages, "ROUTE_C"), true);
+	assert.equal(harness.abortCalls(), 0);
+});
+
+test("a report from a request that ended before paging does not reach the next request", async () => {
+	const { harness, start, report, page } = routedFixture();
+	await start();
+	report({ version: 1, provider: "lab", id: "small" });
+	// Routing failed after the report: Pi ends the run with an error response, never calling context.
+	const failure = { ...assistant(""), stopReason: "error", errorMessage: "routing failed" };
+	await emit(harness, "message_end", { type: "message_end", message: failure });
+	await emit(harness, "agent_end", { type: "agent_end", messages: [failure] });
+	Object.assign(harness.ctx.model, { provider: "router", id: "other", contextWindow: 0 });
+	await start();
+	const unreported = await page();
+	assert.equal(hasMarker(unreported.messages, "ROUTE_C"), true);
+	assert.equal(harness.abortCalls(), 0);
+});
+
+test("a report only applies under the virtual selection it was made for", async () => {
+	const { harness, start, report, page } = routedFixture();
+	await start();
+	report({ version: 1, provider: "lab", id: "small" });
+	Object.assign(harness.ctx.model, { provider: "router", id: "other", contextWindow: 0 });
+	const other = await page();
+	assert.equal(hasMarker(other.messages, "ROUTE_C"), true);
+	assert.equal(harness.abortCalls(), 0);
+});
+
+test("a report made outside a request is ignored", async () => {
+	const { harness, start, report, page } = routedFixture();
+	report({ version: 1, provider: "lab", id: "small" });
+	await start();
+	const early = await page();
+	assert.equal(hasMarker(early.messages, "ROUTE_C"), true);
+	await start();
+	await emit(harness, "model_select", { type: "model_select", model: harness.ctx.model });
+	report({ version: 1, provider: "lab", id: "small" });
+	const afterSwitch = await page();
+	assert.equal(hasMarker(afterSwitch.messages, "ROUTE_C"), true);
+	assert.equal(harness.abortCalls(), 0);
+});
+
+test("a change of routed model keeps a queued rotation", async () => {
+	const { harness, request } = routedFixture();
+	await request({ version: 1, provider: "lab", id: "large" });
+	await runPagingCommand(harness, "rotate");
+	await request({ version: 1, provider: "lab", id: "small" });
+	assert.match(harness.notifications.at(-1)!.message, /rotated to [\d,]+ tokens|skipped the rotation/);
+	assert.equal(harness.abortCalls(), 0);
+});
+
+test("a reported route that cannot be resolved aborts the provider call", async () => {
+	const { harness, request } = routedFixture();
+	harness.addModel({ provider: "lab", id: "broken", contextWindow: 0 });
+	await request({ version: 1, provider: "lab", id: "missing" });
+	assert.equal(harness.abortCalls(), 1);
+	assert.ok(harness.notifications.some((item) => item.level === "error" && /lab\/missing/.test(item.message)));
+	await request({ version: 1, provider: "lab", id: "broken" });
+	assert.equal(harness.abortCalls(), 2);
+	assert.ok(harness.notifications.some((item) => item.level === "error" && /context-window estimate is invalid/.test(item.message)));
+});
+
 test("a fresh extension has no prior frontier", async (t) => {
 	const commits = t.mock.method(ContextCutState.prototype, "commit");
 	const old = resetFixture();
@@ -1576,4 +2226,114 @@ test("uses 2.5 chars/token on Claude and exposes the queued low-trim estimate", 
 	const afterTurn: { ctx: unknown; tokens?: number } = { ctx: harness.ctx };
 	harness.events.emit("context-paging:estimate", afterTurn);
 	assert.equal(afterTurn.tokens, undefined);
+});
+
+test("pages each model against its own model budget", async () => {
+	const harness = createHarness({
+		globalSettings: { contextPaging: { enabled: true, modelOverrides: { "small/model": { tokenBudget: 300 } } } },
+		projectTrusted: false,
+	});
+	const old = user(`OLD ${"x".repeat(2_000)}`);
+	const actual = user("ACTUAL");
+	const selectFor = async (provider: string) => {
+		const model = { provider, id: "model", contextWindow: 64_000 };
+		harness.ctx.model = model;
+		await emit(harness, "model_select", { model });
+		harness.setBranch([entry("old", old), entry("actual", actual)]);
+		return (await emit(harness, "context", { messages: [old, actual] }) as any).messages;
+	};
+	assert.equal(hasMarker(await selectFor("large"), "OLD"), true);
+	assert.equal(hasMarker(await selectFor("small"), "OLD"), false);
+	// A model switch keeps the cut, so back on the larger budget OLD is not re-sent onto a cold cache.
+	assert.equal(hasMarker(await selectFor("large"), "OLD"), false);
+});
+
+test("names a model override in status only when it sets enabled", async () => {
+	const harness = createHarness({
+		globalSettings: {
+			contextPaging: { modelOverrides: { "a/budget": { tokenBudget: 300 }, "a/off": { enabled: false } } },
+		},
+		projectTrusted: false,
+	});
+	for (const id of ["budget", "off"]) {
+		const model = { provider: "a", id, contextWindow: 64_000 };
+		harness.ctx.model = model;
+		await emit(harness, "model_select", { model });
+		await runPagingCommand(harness, "status");
+	}
+	assert.deepEqual(harness.notifications.slice(-2).map((item) => item.message), [
+		"Context paging is enabled for this session.",
+		"Context paging is disabled for a/off by its model override.",
+	]);
+});
+
+test("warns at session start about model overrides that do not apply", async () => {
+	const harness = createHarness({
+		globalSettings: {
+			contextPaging: {
+				modelOverrides: {
+					"a/known": { enabled: false },
+					"openrouter/deep/seek": { enabled: false },
+					"a/typo": { enabled: false },
+					"a/bad": { enabled: "no" },
+				},
+			},
+		},
+		projectTrusted: false,
+	});
+	for (const [provider, id] of [["a", "known"], ["openrouter", "deep/seek"], ["a", "bad"]]) {
+		harness.addModel({ provider: provider!, id: id!, contextWindow: 64_000 });
+	}
+	await emit(harness, "session_start", { reason: "startup" });
+	const warnings = harness.notifications.filter((item) => item.level === "warning");
+	assert.deepEqual(warnings.map((item) => item.message), [
+		"Context paging found problems in these settings:\n"
+			+ '- global contextPaging.modelOverrides["a/bad"].enabled must be true or false.\n'
+			+ '- contextPaging.modelOverrides["a/typo"] matches no model Pi knows at session start.',
+	]);
+});
+
+function modelOverrideFixture(override: Record<string, unknown>, contextPaging: Record<string, unknown> = { tokenBudget: 1_000 }) {
+	const fixture = resetFixture();
+	const model = { provider: "p", id: "m", contextWindow: 64_000 };
+	fixture.harness.ctx.model = model as any;
+	return { ...fixture, model, harness: createHarness({
+		globalSettings: { contextPaging: { enabled: true, ...contextPaging, modelOverrides: { "p/m": override } } }, projectTrusted: false,
+	}) };
+}
+
+async function selectModel(harness: ReturnType<typeof createHarness>, model: object) {
+	harness.ctx.model = model as any;
+	await emit(harness, "model_select", { model });
+}
+
+test("rotate accepts a target between the top-level budget and the model budget", async () => {
+	const { harness, model } = modelOverrideFixture({ tokenBudget: 2_000 });
+	await selectModel(harness, model);
+	await runPagingCommand(harness, "rotate 1500");
+	assert.equal(harness.notifications.at(-1)!.level, "info");
+	assert.match(harness.notifications.at(-1)!.message, /rotate to 1,500 tokens/);
+});
+
+test("rotate trims to the model target when no target is given", async () => {
+	const fixture = modelOverrideFixture({ trimToTokens: 200 });
+	const { harness, model, messages } = fixture;
+	harness.setBranch(messages.map((message, index) => entry(`reset-${index}`, message)));
+	harness.ctx.getSystemPrompt = () => "system";
+	await selectModel(harness, model);
+	await runPagingCommand(harness, "rotate");
+	const rotated = await emit(harness, "context", { messages }) as any;
+	assert.equal(hasMarker(rotated.messages, "RESET_C request"), false, "the top-level 625-token target would keep RESET_C");
+});
+
+test("the headroom warning names the active model's budget and target", async () => {
+	const { harness, model, messages } = modelOverrideFixture(
+		{ tokenBudget: 1_000, trimToTokens: 1_000 }, { tokenBudget: 128_000, trimToTokens: 80_000 },
+	);
+	harness.setBranch(messages.map((message, index) => entry(`reset-${index}`, message)));
+	await selectModel(harness, model);
+	await emit(harness, "context", { messages });
+	assert.deepEqual(harness.notifications.filter((item) => item.level === "warning").map((item) => item.message), [
+		"Context paging tokenBudget=1000, trimToTokens=1000 leaves no headroom. A smaller trimToTokens restores room between cuts.",
+	]);
 });
