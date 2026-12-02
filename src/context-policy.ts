@@ -15,6 +15,20 @@ import {
 
 export { DEFAULT_CONTEXT_TOKEN_BUDGET } from "./settings.ts";
 
+// Claude's characters per token, because Pi's 4 undercounts Claude's tokenizer (Opus 4.7+).
+export const CLAUDE_CHARS_PER_TOKEN = 2.5;
+export const DEFAULT_CHARS_PER_TOKEN = 4;
+
+export function modelCharsPerToken(model?: { provider?: string; id?: string } | string): number {
+	const name = typeof model === "string" ? model : `${model?.provider ?? ""}/${model?.id ?? ""}`;
+	return /claude/i.test(name) ? CLAUDE_CHARS_PER_TOKEN : DEFAULT_CHARS_PER_TOKEN;
+}
+
+export function scaleTokenEstimate(tokensAtFour: number, charsPerToken = DEFAULT_CHARS_PER_TOKEN): number {
+	return charsPerToken === DEFAULT_CHARS_PER_TOKEN
+		? tokensAtFour : Math.ceil(tokensAtFour * DEFAULT_CHARS_PER_TOKEN / charsPerToken);
+}
+
 export type ResidentToolDefinition = {
 	name: string;
 	description: string;
@@ -25,6 +39,7 @@ export type ContextSelectionInput = {
 	messages: readonly AgentMessage[];
 	systemPrompt: string;
 	activeTools: readonly ResidentToolDefinition[];
+	charsPerToken?: number;
 	modelContextWindow: number | undefined;
 	tokenBudget: number;
 	/** FIFO advance destination; omission derives the adaptive target from tokenBudget. */
@@ -117,10 +132,13 @@ function isToolCallBlock(block: unknown): block is ToolCallBlock {
 		&& typeof (block as { name?: unknown }).name === "string";
 }
 
-export function residentTokenEstimate(input: Pick<ContextSelectionInput, "systemPrompt" | "activeTools">): number {
+export function residentTokenEstimate(
+	input: Pick<ContextSelectionInput, "systemPrompt" | "activeTools" | "charsPerToken">,
+): number {
 	const tools = input.activeTools.map(({ name, description, parameters }) => ({ name, description, parameters }));
+	const charsPerToken = input.charsPerToken ?? DEFAULT_CHARS_PER_TOKEN;
 	// Pi 0.87 counts the rendered system content and toolsAdded schema together.
-	return Math.ceil((input.systemPrompt.length + JSON.stringify(tools).length) / 4);
+	return Math.ceil((input.systemPrompt.length + JSON.stringify(tools).length) / charsPerToken);
 }
 
 function structureError(message: string): ContextSelectionError {
@@ -314,6 +332,7 @@ function groupContext(messages: readonly AgentMessage[], outgoingOnly: readonly 
 
 // Per-call estimates and generated notices; these never enter the cross-call state.
 type TokenCache = {
+	charsPerToken: number;
 	messages: Map<AgentMessage, number>;
 	units: WeakMap<readonly AgentMessage[], number>;
 };
@@ -323,7 +342,7 @@ function messageEstimate(message: AgentMessage, cache: TokenCache): number {
 	if (message.role === "system") return 0;
 	const cached = cache.messages.get(message);
 	if (cached !== undefined) return cached;
-	const estimate = estimateTokens(message);
+	const estimate = scaleTokenEstimate(estimateTokens(message), cache.charsPerToken);
 	cache.messages.set(message, estimate);
 	return estimate;
 }
@@ -553,6 +572,7 @@ function cutSnapshot(frontier: ContextCutFrontier, notice: UserMessage, conversa
 // and budget-only fallbacks, so their atomicity and safety rules cannot drift.
 export function selectContext(input: ContextSelectionInput): ContextSelection {
 	const { budgetTokens, trimToTokens: targetTokens, modelLimit } = contextTokenLimits(input);
+	const charsPerToken = input.charsPerToken ?? DEFAULT_CHARS_PER_TOKEN;
 	const contextTokens = validContextTokens(input.contextTokens) ? input.contextTokens : undefined;
 	const tokenEstimates = contextTokens !== undefined && validTokenEstimates(input.tokenEstimates, input.messages.length)
 		? input.tokenEstimates : undefined;
@@ -561,7 +581,7 @@ export function selectContext(input: ContextSelectionInput): ContextSelection {
 	const { messages, outgoingOnly } = normalizeInterruptedExchanges(input.messages, inputOutgoingOnly, input.rawHistoryItems);
 	const grouped = groupContext(messages, outgoingOnly);
 	const outgoing = new Map(messages.map((message, index) => [message, outgoingOnly[index]!]));
-	const cache: TokenCache = { messages: new Map(), units: new WeakMap() };
+	const cache: TokenCache = { charsPerToken, messages: new Map(), units: new WeakMap() };
 	if (tokenEstimates) {
 		for (let index = 0; index < input.messages.length; index++) {
 			cache.messages.set(input.messages[index]!, tokenEstimates.messageTokens[index]!);
@@ -617,7 +637,7 @@ export function selectContext(input: ContextSelectionInput): ContextSelection {
 		// so it never turns a request that fits with the plain notice into an error. A remembered
 		// notice was sized for an earlier request, so it is resized before this request overflows.
 		const floorTokens = requestTokens(view) + (protectedMessages ? unitEstimate(protectedMessages, cache) : 0);
-		const noticeCharacters = Math.max(0, budgetTokens - calibrated(floorTokens)) * 4;
+		const noticeCharacters = Math.max(0, budgetTokens - calibrated(floorTokens)) * charsPerToken;
 		const finish = (mode: ContextSelectionMode, outgoingNotice = notice, replacement?: ToolExchange): FifoSelection => {
 			const replacementDelta = replacement && protectedExchange
 				? unitEstimate(replacement.messages, cache) - unitEstimate(protectedExchange.messages, cache) : 0;
@@ -645,7 +665,7 @@ export function selectContext(input: ContextSelectionInput): ContextSelection {
 			if (!unit || unit.messages === protectedMessages) {
 				if (count === 0 && previous && calibrated(retained + noticeTokens) > budgetTokens) {
 					notice = pagingNotice(budgetTokens, evictedId, toolReference, conversation, noticeCharacters);
-					noticeTokens = estimateTokens(notice);
+					noticeTokens = scaleTokenEstimate(estimateTokens(notice), charsPerToken);
 				}
 				if (calibrated(retained + noticeTokens) <= budgetTokens) {
 					return finish(previous || count > 0 ? "paged" : "within-budget");
@@ -675,7 +695,7 @@ export function selectContext(input: ContextSelectionInput): ContextSelection {
 			if (conversationGrew || nextNoticeKey !== noticeKey) {
 				notice = pagingNotice(budgetTokens, evictedId, toolReference, conversation, noticeCharacters);
 				// Not cached: the cache would keep every rebuilt notice alive until this call ends.
-				noticeTokens = estimateTokens(notice);
+				noticeTokens = scaleTokenEstimate(estimateTokens(notice), charsPerToken);
 				noticeKey = nextNoticeKey;
 			}
 			if (stateful) {

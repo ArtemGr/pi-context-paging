@@ -4,6 +4,7 @@ import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-wor
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
 	contextTokenLimits,
+	modelCharsPerToken,
 	residentTokenEstimate,
 	selectContext,
 	type ContextSelection,
@@ -130,11 +131,13 @@ export default function contextPagingExtension(
 	const cutState = new ContextCutState();
 	let projectionWatermark: ProjectionWatermark | undefined;
 	let latestInput: InputTokenCount | undefined;
+	let inFlightPagedTokens: number | undefined;
 	let pendingRotation: { trimToTokens?: number } | undefined;
 	const warnedSettingPairs = new Set<string>();
 	const resetModelAccounting = () => {
 		usageTracker.clear();
 		latestInput = undefined;
+		inFlightPagedTokens = undefined;
 	};
 	// messageCosts and projectionWatermark hold model-independent estimates and projections, so they reset here only.
 	const resetPagingState = () => {
@@ -246,6 +249,7 @@ export default function contextPagingExtension(
 					return;
 				}
 				pendingRotation = { trimToTokens: rotateCommand.trimToTokens };
+				pi.events?.emit("context-paging:changed", undefined);
 				ctx.ui.notify(`Context paging will rotate to ${effective.toLocaleString("en-US")} tokens on the next request.`, "info");
 				return;
 			}
@@ -259,6 +263,7 @@ export default function contextPagingExtension(
 					pendingRotation = undefined;
 				}
 				sessionEnabled = enabled;
+				pi.events?.emit("context-paging:changed", undefined);
 				publishStatus(ctx);
 			} else if (action !== "" && action !== "status") {
 				ctx.ui.notify(COMMAND_USAGE, "warning");
@@ -270,6 +275,51 @@ export default function contextPagingExtension(
 
 	registerContextPagingTools(pi, {
 		snapshot,
+	});
+
+	// Dry-runs a queued rotation (or returns the in-flight paged request's estimate until its reply reports usage) so
+	// pi-compact-ag's footer can show the low-trim size that will be sent after a restart or rotation countdown.
+	pi.events?.on("context-paging:estimate", (event) => {
+		const query = event as { ctx: ExtensionContext; tokens?: number };
+		if (!isEnabled()) return;
+		if (inFlightPagedTokens !== undefined) {
+			query.tokens = inFlightPagedTokens;
+			return;
+		}
+		if (!pendingRotation) return;
+		try {
+			const rawHistoryItems = refresh(query.ctx);
+			const persistent = canonicalSessionMessages ?? persistentSessionMessages(query.ctx);
+			if (persistent.length === 0) return;
+			usageTracker.bindKeys(historyItemKeyResolver(rawHistoryItems));
+			const charsPerToken = modelCharsPerToken(query.ctx.model);
+			const systemPrompt = query.ctx.getSystemPrompt();
+			const activeTools = activeResidentTools(pi);
+			const residentTokens = residentTokenEstimate({ systemPrompt, activeTools, charsPerToken });
+			// A 0-token trailing user prompt closes the last saved turn so selectContext can evict it as a
+			// completedTurn, matching the grouping the next real prompt will see.
+			const messages: AgentMessage[] = [...persistent, { role: "user", content: "", timestamp: 0 }];
+			const contextTokens = usageTracker.prepare(
+				messages, residentTokens, query.ctx.getContextUsage()?.tokens, messages, charsPerToken,
+			);
+			const selection = selectContext({
+				messages,
+				systemPrompt,
+				activeTools,
+				charsPerToken,
+				modelContextWindow: query.ctx.model?.contextWindow,
+				tokenBudget: resolvedSettings.tokenBudget,
+				trimToTokens: pendingRotation.trimToTokens ?? resolvedSettings.trimToTokens,
+				rotate: true,
+				cutState: cutState.peek(rawHistoryItems),
+				contextTokens,
+				tokenEstimates: usageTracker.tokenEstimates,
+				rawHistoryItems,
+			});
+			if (selection.advanced) query.tokens = Math.round(selection.estimatedTokens);
+		} catch {
+			// Leave query.tokens unset if history or settings cannot be selected.
+		}
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
@@ -292,6 +342,10 @@ export default function contextPagingExtension(
 	});
 	pi.on("turn_end", (event, ctx) => {
 		usageTracker.recordResponse(event.message);
+		if (inFlightPagedTokens !== undefined) {
+			inFlightPagedTokens = undefined;
+			pi.events?.emit("context-paging:changed", undefined);
+		}
 		latestInput = reportedInputTokens(event.message) ?? (latestInput?.estimated ? latestInput : undefined);
 		refreshSafely(ctx);
 	});
@@ -329,14 +383,16 @@ export default function contextPagingExtension(
 		// The rotation stays queued until selection succeeds, so an aborted provider call does not lose it.
 		const rotation = pendingRotation;
 		try {
+			const charsPerToken = modelCharsPerToken(ctx.model);
 			const systemPrompt = ctx.getSystemPrompt();
 			const activeTools = activeResidentTools(pi);
-			const residentTokens = residentTokenEstimate({ systemPrompt, activeTools });
+			const residentTokens = residentTokenEstimate({ systemPrompt, activeTools, charsPerToken });
 			const outgoingOnly = canonicalSessionMessages
 				? usageTracker.outgoingOnly(event.messages, canonicalSessionMessages)
 				: undefined;
+			const persistent = canonicalSessionMessages ?? [];
 			const contextTokens = usageTracker.prepare(
-				event.messages, residentTokens, ctx.getContextUsage()?.tokens, canonicalSessionMessages ?? [],
+				event.messages, residentTokens, ctx.getContextUsage()?.tokens, persistent, charsPerToken,
 			);
 			const selectionLimits = {
 				modelContextWindow: ctx.model?.contextWindow,
@@ -347,6 +403,7 @@ export default function contextPagingExtension(
 				messages: event.messages,
 				systemPrompt,
 				activeTools,
+				charsPerToken,
 				...selectionLimits,
 				rotate: rotation !== undefined,
 				cutState: cutState.prepare(rawHistoryItems),
@@ -356,7 +413,7 @@ export default function contextPagingExtension(
 				rawHistoryItems,
 			});
 			// Unknown canonical provenance is an empty trusted subset, never the outgoing request.
-			usageTracker.recordSelection(selection.messages, residentTokens, canonicalSessionMessages ?? []);
+			usageTracker.recordSelection(selection.messages, residentTokens, persistent, charsPerToken);
 			cutState.commit(selection.cutState);
 			if (rotation) {
 				// Cleared alongside the commit: this handler is synchronous, so later tool calls in the turn do not rotate again.
@@ -364,9 +421,11 @@ export default function contextPagingExtension(
 				const outcome = rotationOutcome(selection, contextTokenLimits(selectionLimits).trimToTokens);
 				ctx.ui.notify(outcome.message, outcome.level);
 			}
+			inFlightPagedTokens = selection.advanced ? Math.round(selection.estimatedTokens) : undefined;
 			latestInput = { tokens: selection.estimatedTokens, estimated: true };
 			return { messages: selection.messages };
 		} catch (error) {
+			inFlightPagedTokens = undefined;
 			ctx.abort();
 			ctx.ui.notify(`Context paging aborted this provider call: ${errorMessage(error)}`, "error");
 			return { messages: event.messages };

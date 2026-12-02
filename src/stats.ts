@@ -1,6 +1,7 @@
 import { stat } from "node:fs/promises";
 import { estimateTokens, sessionEntryToContextMessages, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { DEFAULT_CHARS_PER_TOKEN, modelCharsPerToken, scaleTokenEstimate } from "./context-policy.ts";
 
 export type InputTokenCount = { tokens: number; estimated: boolean };
 
@@ -36,7 +37,7 @@ function latestBranchInput(entries: readonly SessionEntry[]): InputTokenCount | 
 	return undefined;
 }
 
-function savedHistoryTokens(entries: readonly SessionEntry[]): number {
+function savedHistoryTokens(entries: readonly SessionEntry[], charsPerToken = DEFAULT_CHARS_PER_TOKEN): number {
 	const byId = new Map(entries.map((entry) => [entry.id, entry]));
 	let total = 0;
 	for (const entry of entries) {
@@ -46,7 +47,7 @@ function savedHistoryTokens(entries: readonly SessionEntry[]): number {
 			messages = target ? sessionEntryToContextMessages(target)
 				.map((message) => ({ ...message, content: entry.replacement!.content } as AgentMessage)) : [];
 		}
-		for (const message of messages) total += estimateTokens(message);
+		for (const message of messages) total += scaleTokenEstimate(estimateTokens(message), charsPerToken);
 	}
 	return total;
 }
@@ -108,7 +109,7 @@ export async function contextPagingStats(
 	latestInput?: InputTokenCount,
 ): Promise<string> {
 	const entries = ctx.sessionManager.getEntries();
-	const historyTokens = savedHistoryTokens(entries);
+	const historyTokens = savedHistoryTokens(entries, modelCharsPerToken(ctx.model));
 	const records = recordedUsage(entries);
 	const input = latestInput ?? latestBranchInput(ctx.sessionManager.getBranch());
 	const window = ctx.model?.contextWindow;

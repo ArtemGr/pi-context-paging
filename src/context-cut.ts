@@ -36,6 +36,11 @@ export class ContextCutState {
 		return this.snapshot;
 	}
 
+	peek(rawHistoryItems: readonly HistoryItem[] | undefined): ContextCutSnapshot | undefined {
+		return this.snapshot && rawCutFrontierResolves(rawHistoryItems, this.snapshot.frontier)
+			? this.snapshot : undefined;
+	}
+
 	commit(snapshot: ContextCutSnapshot | undefined): void {
 		this.snapshot = snapshot;
 	}

@@ -2,6 +2,7 @@ import { estimateTokens } from "@earendil-works/pi-coding-agent";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { calibrateResponse, type ContextTokenEstimates, type ResponseCalibration } from "./context-calibration.ts";
 import { MessageCostCache, type MessageKeyResolver } from "./context-costs.ts";
+import { DEFAULT_CHARS_PER_TOKEN, scaleTokenEstimate } from "./context-policy.ts";
 
 type SnapshotMessage = {
 	message: AgentMessage;
@@ -13,6 +14,7 @@ type SnapshotMessage = {
 type SelectedRequest = {
 	messages: readonly SnapshotMessage[];
 	residentTokens: number;
+	charsPerToken: number;
 };
 
 type ResponseAnchor = SelectedRequest & {
@@ -77,6 +79,7 @@ export class ContextUsageTracker {
 		residentTokens: number,
 		contextTokens: unknown,
 		persistentMessages?: readonly AgentMessage[],
+		charsPerToken = DEFAULT_CHARS_PER_TOKEN,
 	): number | undefined {
 		this.preparedTokenEstimates = undefined;
 		if (!validUsageTokens(contextTokens) || !this.anchor || !Number.isFinite(residentTokens) || residentTokens < 0) return undefined;
@@ -88,10 +91,10 @@ export class ContextUsageTracker {
 		if (persistentResponseIndex < 0
 			|| this.fingerprint(persistent[persistentResponseIndex]!) !== this.anchor.response.fingerprint) return undefined;
 		// Pi status includes EVERY projected persistent message after its latest usage,
-		// including system/tool updates that outgoing hooks may omit.
+		// including system/tool updates that outgoing hooks may omit; Pi sums raw estimateTokens (chars / 4) there.
 		const persistentTailTokens = persistent.slice(persistentResponseIndex + 1)
-			.reduce((total, message) => total + this.estimate(message), 0);
-		const current = this.snapshot(messages, persistent);
+			.reduce((total, message) => total + this.rawEstimate(message), 0);
+		const current = this.snapshot(messages, persistent, charsPerToken);
 
 		for (let responseIndex = current.length - 1; responseIndex >= 0; responseIndex--) {
 			if (current[responseIndex]!.fingerprint !== this.anchor.response.fingerprint) continue;
@@ -122,9 +125,12 @@ export class ContextUsageTracker {
 		messages: readonly AgentMessage[],
 		residentTokens: number,
 		persistentMessages?: readonly AgentMessage[],
+		charsPerToken = DEFAULT_CHARS_PER_TOKEN,
 	): void {
 		if (!Number.isFinite(residentTokens) || residentTokens < 0) return;
-		this.pending = { messages: this.snapshot(messages, persistentMessages), residentTokens };
+		this.pending = {
+			messages: this.snapshot(messages, persistentMessages, charsPerToken), residentTokens, charsPerToken,
+		};
 	}
 
 	outgoingOnly(messages: readonly AgentMessage[], persistentMessages: readonly AgentMessage[]): boolean[] {
@@ -135,7 +141,7 @@ export class ContextUsageTracker {
 		if (!this.pending) return;
 		const reportedTokens = usageTokens(message);
 		if (reportedTokens !== undefined) {
-			const response = this.snapshot([message], [message])[0]!;
+			const response = this.snapshot([message], [message], this.pending.charsPerToken)[0]!;
 			const calibration = calibrateResponse(this.pending.residentTokens,
 				this.tokens(this.pending.messages) + response.tokens, reportedTokens, this.residentOverhead,
 				this.tokens(this.pending.messages.filter(({ persistent }) => !persistent)));
@@ -169,7 +175,11 @@ export class ContextUsageTracker {
 		return messageTokens;
 	}
 
-	private snapshot(messages: readonly AgentMessage[], persistentMessages = messages): SnapshotMessage[] {
+	private snapshot(
+		messages: readonly AgentMessage[],
+		persistentMessages = messages,
+		charsPerToken = DEFAULT_CHARS_PER_TOKEN,
+	): SnapshotMessage[] {
 		let persistentIndex = 0;
 		return messages.map((message) => {
 			const fingerprint = this.fingerprint(message);
@@ -181,7 +191,9 @@ export class ContextUsageTracker {
 			) candidateIndex++;
 			const persistent = candidateIndex < persistentMessages.length;
 			if (persistent) persistentIndex = candidateIndex + 1;
-			return { message, fingerprint, tokens: this.estimate(message), persistent };
+			return {
+				message, fingerprint, tokens: scaleTokenEstimate(this.rawEstimate(message), charsPerToken), persistent,
+			};
 		});
 	}
 
@@ -209,7 +221,7 @@ export class ContextUsageTracker {
 		return fingerprint;
 	}
 
-	private estimate(message: AgentMessage): number {
+	private rawEstimate(message: AgentMessage): number {
 		const key = this.keyFor?.(message);
 		if (this.costs) return this.costs.estimate(message, key, () => estimateTokens(message));
 		const cached = this.estimates.get(message);
